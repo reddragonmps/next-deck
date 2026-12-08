@@ -1,0 +1,1966 @@
+#!/usr/bin/env python3
+"""Integration tests for the Next Deck backend (dev-only, NOT shipped).
+
+Covers the full behavioral contract: config store + validation, the log ring,
+the sync engine against a fake nextcloudcmd (ordering, env-only credentials,
+failure handling, echo guard, killpg on unload, big output lines), symlink
+handling (per-target runs fed real paths, MKCOL folder creation, flatpak
+exposure, watcher coverage of link targets), the link_runs contract
+(watcher-driven pair syncs are tree-only; manual, boot and periodic requests
+include the links), the network-availability gate, the game-running gate
+(frontend game-session signal: deferral, exit catch-up, toggle-off
+resume), sync-completion
+notifications, the inotify watch tree (tree build, auto-watch, subtree drop,
+debounce, toggle, overflow, unavailability), the scheduler, pair/config RPCs,
+clean unload, and the static efficiency greps.
+
+Run:  python3 dev/test_backend.py
+"""
+import asyncio
+import base64
+import glob
+import importlib
+import importlib.util
+import json
+import os
+import re
+import shutil
+import ssl
+import stat as statmod
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+
+import decky  # dev stub; reloaded per test so env is re-resolved
+
+FAKE = os.path.join(HERE, "fake_nextcloudcmd.py")
+PY = sys.executable
+DEBOUNCE = 0.25   # SyncEngine.DEBOUNCE_S patched down for fast tests
+USER = "deck"
+PASSWORD = "***"
+
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+
+def load_main():
+    """Fresh main + backend modules: main.py is re-executed per test, and
+    cached backend modules would leak monkeypatches between tests."""
+    for name in [n for n in sys.modules
+                 if n == "backend" or n.startswith("backend.")]:
+        del sys.modules[name]
+    path = os.path.join(ROOT, "main.py")
+    spec = importlib.util.spec_from_file_location("nextdeck_main", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    import backend.nextcloudcmd
+    import backend.network
+    import backend.symlinks
+    import backend.watcher
+    import backend.webdav
+    setattr(module, "nextcloudcmd", backend.nextcloudcmd)
+    setattr(module, "network", backend.network)
+    setattr(module, "symlinks", backend.symlinks)
+    setattr(module, "watcher", backend.watcher)
+    setattr(module, "webdav", backend.webdav)
+    return module
+
+
+def setup_test(name):
+    """Fresh settings dir, reloaded decky stub, fresh main module."""
+    settings = os.path.realpath(tempfile.mkdtemp(prefix="nextdeck-{}-".format(name)))
+    os.environ["DECKY_PLUGIN_SETTINGS_DIR"] = settings
+    importlib.reload(decky)
+    mod = load_main()
+    mod.SyncEngine.DEBOUNCE_S = DEBOUNCE
+    return mod, settings
+
+
+def teardown(settings):
+    shutil.rmtree(settings, ignore_errors=True)
+    for k in list(os.environ):
+        if k.startswith("NEXTDECK_"):
+            del os.environ[k]
+
+
+def write_config(mod, settings, cfg):
+    store = mod.ConfigStore(os.path.join(settings, "config.json"))
+    return store.save(cfg)
+
+
+def make_plugin(mod, transcript=None, fake_env=None):
+    for k in list(os.environ):
+        if k.startswith("NEXTDECK_"):
+            del os.environ[k]
+    if transcript:
+        os.environ["NEXTDECK_FAKE_TRANSCRIPT"] = transcript
+    for k, v in (fake_env or {}).items():
+        os.environ[k] = str(v)
+    return mod.Plugin(engine_binary=[PY, FAKE])
+
+
+def make_config(**overrides):
+    cfg = {
+        "user": USER,
+        "password": PASSWORD,
+        "url": "https://cloud.example.com",
+        "sync_interval_value": 15,
+        "sync_interval_unit": "m",
+        "watch_changes": True,
+        # off by default in tests so a plugin load never syncs on its own;
+        # the boot-sync test opts in explicitly
+        "sync_on_boot": False,
+        # on like production; setup_test stubs the scan to False, so the
+        # game gate never fires unless a test opts in
+        "pause_sync_on_game": True,
+        "pairs": [],
+    }
+    cfg.update(overrides)
+    return cfg
+
+
+def pair(name, local, remote):
+    return {"name": name, "local": local, "remote_path": remote}
+
+
+def fd_count():
+    return len(os.listdir("/proc/self/fd"))
+
+
+def sched_fd(plugin):
+    """Persistent fds the scheduler holds (the CLOCK_BOOTTIME timerfd)."""
+    return 1 if plugin.scheduler._timerfd is not None else 0
+
+
+def watched(w):
+    return {p for p, _owners in w._wds.values()}
+
+
+def read_transcript(path):
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as fh:
+        return [json.loads(line) for line in fh if line.strip()]
+
+
+def remote_of(rec):
+    return rec["argv"][rec["argv"].index("--path") + 1]
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+async def wait_until(fn, timeout=10.0, interval=0.05):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if fn():
+            return True
+        await asyncio.sleep(interval)
+    return fn()
+
+
+def log_lines(plugin):
+    return plugin.log_buffer.get_logs(0)["lines"]
+
+
+async def assert_no_stray_tasks():
+    await asyncio.sleep(0.05)   # let pending emit tasks run
+    stray = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    assert not stray, "stray tasks after unload: {}".format(stray)
+
+
+# --------------------------------------------------------------------------
+# config store
+# --------------------------------------------------------------------------
+
+def test_config_roundtrip():
+    mod, settings = setup_test("config")
+    try:
+        store = mod.ConfigStore(os.path.join(settings, "config.json"))
+        assert store.load() == mod.ConfigStore.defaults()
+        cfg = make_config(pairs=[pair("Docs ünicode", "", "/Docs")])
+        clean = store.save(cfg)
+        assert statmod.S_IMODE(os.stat(store.path).st_mode) == 0o600
+        with open(store.path, encoding="utf-8") as fh:
+            assert json.load(fh) == clean
+        assert store.load() == clean
+    finally:
+        teardown(settings)
+
+
+def test_config_validation():
+    mod, settings = setup_test("valid")
+    try:
+        store = mod.ConfigStore(os.path.join(settings, "config.json"))
+        good = make_config(pairs=[pair("Docs", "", "/Docs")])
+        clean = store.save(good)
+        bad = [
+            ({}, "user"),
+            (make_config(user="  "), "user"),
+            (make_config(url=""), "url"),
+            (make_config(url="ftp://h/x"), "url"),
+            (make_config(url="https://cloud.example.com/"), "'/'"),
+            (make_config(url="https://cloud.example.com/remote/webdav"), "remote"),
+            (make_config(sync_interval_value=0), "second"),
+            (make_config(sync_interval_value=1.5), "whole"),
+            (make_config(sync_interval_value=True), "whole"),
+            (make_config(sync_interval_unit="d"), "unit"),
+            (make_config(watch_changes="yes"), "boolean"),
+            (make_config(follow_symlinks="yes"), "boolean"),
+            (make_config(sync_on_boot="yes"), "boolean"),
+            (make_config(pause_sync_on_game="yes"), "boolean"),
+            (make_config(pairs=[pair("A", "", ""), pair("A", "", "")]), "unique"),
+            (make_config(pairs=[pair("", "", "")]), "name"),
+            (make_config(pairs=[pair("A", "relative/path", "")]), "absolute"),
+            (make_config(pairs=[pair("A", "", "Docs")]), "'/'"),
+        ]
+        for bad_cfg, fragment in bad:
+            try:
+                store.save(bad_cfg)
+                raise AssertionError("accepted invalid config: {!r}".format(bad_cfg))
+            except mod.ConfigError as exc:
+                assert str(exc).strip(), "rejection must carry a toast-able message"
+                assert fragment.lower() in str(exc).lower(), \
+                    "message {!r} lacks {!r}".format(str(exc), fragment)
+        with open(store.path, encoding="utf-8") as fh:
+            assert json.load(fh) == clean, "failed saves must leave the file untouched"
+    finally:
+        teardown(settings)
+
+
+def test_symlink_and_corrupt_config():
+    mod, settings = setup_test("symlink")
+    try:
+        store = mod.ConfigStore(os.path.join(settings, "config.json"))
+        real = os.path.join(settings, "real")
+        os.mkdir(real)
+        link = os.path.join(settings, "link")
+        os.symlink(real, link)
+        clean = store.save(make_config(pairs=[pair("A", link, "/A")]))
+        assert clean["pairs"][0]["local"] == os.path.realpath(real), \
+            "symlinked local path must be stored canonicalized"
+        assert store.load()["pairs"][0]["local"] == os.path.realpath(real)
+
+        with open(store.path, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        assert store.load() == mod.ConfigStore.defaults()
+        assert not os.path.exists(store.path)
+        assert len(glob.glob(store.path + ".corrupt-*")) == 1, \
+            "corrupt config must be quarantined, not deleted"
+    finally:
+        teardown(settings)
+
+
+# --------------------------------------------------------------------------
+# log ring
+# --------------------------------------------------------------------------
+
+async def _log_buffer_body():
+    mod, settings = setup_test("logs")
+    try:
+        loop = asyncio.get_running_loop()
+        events = []
+        orig_emit = decky.emit
+
+        async def fake_emit(event, *args):
+            events.append(event)
+
+        decky.emit = fake_emit
+        try:
+            buf = mod.LogBuffer(loop=loop)
+            for i in range(3):
+                buf.log("line-{}".format(i), pair="Docs")
+            await asyncio.sleep(0.05)
+            assert events == [], "no ping may fire while no viewer is open"
+            logs = buf.get_logs(0)
+            assert set(logs) == {"end", "lines"} and logs["end"] == 3
+            assert re.match(
+                r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2} \[Docs\] line-0$",
+                logs["lines"][0]), logs["lines"][0]
+
+            buf.set_log_stream(True)
+            for i in range(3):
+                buf.log("x-{}".format(i))
+            await asyncio.sleep(0.05)
+            assert events.count("nextdeck/logs_updated") == 1, \
+                "one ping per batch, got: {}".format(events)
+
+            n = mod.LogBuffer.CAPACITY
+            for i in range(n + 5):
+                buf.log("flood-{}".format(i))
+            logs = buf.get_logs(0)
+            assert logs["end"] == 6 + n + 5
+            assert len(logs["lines"]) == n, "ring must cap at CAPACITY"
+            assert len(buf.get_logs(logs["end"] - 5)["lines"]) == 5
+            assert len(buf.get_logs(logs["end"] + 100)["lines"]) == n, \
+                "since beyond the counter returns the whole ring"
+            assert not [f for f in os.listdir(settings) if f.startswith("sync.log")], \
+                "logs are memory-only: no log file may be written"
+        finally:
+            decky.emit = orig_emit
+    finally:
+        teardown(settings)
+
+
+def test_log_buffer():
+    asyncio.run(_log_buffer_body())
+
+
+# --------------------------------------------------------------------------
+# sync engine
+# --------------------------------------------------------------------------
+
+async def _sync_body():
+    mod, settings = setup_test("sync")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a = os.path.join(settings, "A"); os.mkdir(a)
+        b = os.path.join(settings, "B"); os.mkdir(b)
+        write_config(mod, settings, make_config(
+            pairs=[pair("Docs", a, "/Docs"), pair("Photos", b, "/Photos")]))
+        fd_base = fd_count()
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            assert plugin.status["watcher"] == "on"
+            await plugin.sync_now()
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 2)
+            assert await wait_until(lambda: plugin.status["state"] == "idle")
+            recs = read_transcript(transcript)
+            assert [remote_of(r) for r in recs] == ["/Docs", "/Photos"], \
+                "batch must run in config order"
+            for r in recs:
+                assert r["nc_user"] == USER and r["nc_password"] == PASSWORD, \
+                    "bad credentials record: {!r}".format(r)
+                assert all(PASSWORD not in arg for arg in r["argv"]), \
+                    "password must never appear in argv"
+                assert r["nice"] >= mod.nextcloudcmd.NICE, "child must be reniced"
+            assert plugin.status["last_sync_at"], "success must stamp last_sync"
+            assert any("using nextcloudcmd argv" in l for l in log_lines(plugin))
+            assert fd_count() == fd_base + 1 + sched_fd(plugin)   # watcher + scheduler fds
+        finally:
+            await plugin._unload()
+        assert fd_count() == fd_base
+        await assert_no_stray_tasks()
+    finally:
+        teardown(settings)
+
+
+def test_sync_engine():
+    asyncio.run(_sync_body())
+
+
+async def _failure_body():
+    mod, settings = setup_test("fail")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a = os.path.join(settings, "A"); os.mkdir(a)
+        write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
+        plugin = make_plugin(mod, transcript, {"NEXTDECK_FAKE_EXIT": "1"})
+        await plugin._main()
+        try:
+            await plugin.sync_now()
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
+            assert await wait_until(lambda: plugin.status["state"] == "error")
+            assert plugin.status["last_sync_at"] is None, \
+                "failure must not stamp last_sync"
+            assert any("[Docs]" in l and "simulated failure" in l
+                       for l in log_lines(plugin))
+        finally:
+            await plugin._unload()
+    finally:
+        teardown(settings)
+
+
+def test_sync_failure():
+    asyncio.run(_failure_body())
+
+
+async def _boot_sync_body():
+    mod, settings = setup_test("boot")
+    try:
+        a = os.path.join(settings, "A"); os.mkdir(a)
+        pairs = [pair("Docs", a, "/Docs")]
+
+        # enabled + complete config: one sync fires on load, no sync_now
+        transcript = os.path.join(settings, "t.jsonl")
+        write_config(mod, settings, make_config(sync_on_boot=True, pairs=pairs))
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            assert await wait_until(
+                lambda: len(read_transcript(transcript)) == 1)
+            assert await wait_until(lambda: plugin.status["last_sync_at"])
+            assert any("sync on boot" in l for l in log_lines(plugin))
+        finally:
+            await plugin._unload()
+
+        # disabled: a plugin load must not sync on its own
+        transcript2 = os.path.join(settings, "t2.jsonl")
+        write_config(mod, settings, make_config(sync_on_boot=False, pairs=pairs))
+        plugin = make_plugin(mod, transcript2)
+        await plugin._main()
+        try:
+            await asyncio.sleep(0.4)
+            assert not os.path.exists(transcript2), \
+                "sync_on_boot=false must not sync on load"
+        finally:
+            await plugin._unload()
+
+        # enabled but no complete pair: nothing to sync, nothing logged
+        transcript3 = os.path.join(settings, "t3.jsonl")
+        write_config(mod, settings, make_config(sync_on_boot=True, pairs=[]))
+        plugin = make_plugin(mod, transcript3)
+        await plugin._main()
+        try:
+            await asyncio.sleep(0.4)
+            assert not os.path.exists(transcript3), \
+                "boot sync with no complete pair must do nothing"
+            assert not any("sync on boot" in l for l in log_lines(plugin))
+        finally:
+            await plugin._unload()
+        await assert_no_stray_tasks()
+    finally:
+        teardown(settings)
+
+
+def test_sync_on_boot():
+    asyncio.run(_boot_sync_body())
+
+
+async def _echo_body():
+    mod, settings = setup_test("echo")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a = os.path.join(settings, "A"); os.mkdir(a)
+        write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
+        plugin = make_plugin(mod, transcript, {"NEXTDECK_FAKE_WRITE": "1"})
+        await plugin._main()
+        try:
+            await plugin.sync_now()
+            # initial run + exactly one trailing re-check for the write it made
+            assert await wait_until(
+                lambda: len(read_transcript(transcript)) == 2, timeout=15)
+            await asyncio.sleep(DEBOUNCE * 4)
+            assert len(read_transcript(transcript)) == 2, \
+                "echo guard must not loop: {} runs".format(
+                    len(read_transcript(transcript)))
+            assert await wait_until(lambda: plugin.status["state"] == "idle")
+        finally:
+            await plugin._unload()
+
+        # journal-only writes are client state files: ignored entirely
+        transcript2 = os.path.join(settings, "t2.jsonl")
+        plugin = make_plugin(mod, transcript2, {"NEXTDECK_FAKE_JOURNAL": "1"})
+        await plugin._main()
+        try:
+            await plugin.sync_now()
+            assert await wait_until(lambda: len(read_transcript(transcript2)) == 1)
+            assert os.path.exists(os.path.join(a, ".sync_testhash.db"))
+            await asyncio.sleep(DEBOUNCE * 4)
+            assert len(read_transcript(transcript2)) == 1, \
+                "journal writes must not schedule follow-up syncs"
+        finally:
+            await plugin._unload()
+    finally:
+        teardown(settings)
+
+
+def test_echo_guard():
+    asyncio.run(_echo_body())
+
+
+async def _bigstdout_body():
+    mod, settings = setup_test("bigout")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a = os.path.join(settings, "A"); os.mkdir(a)
+        write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
+        plugin = make_plugin(mod, transcript, {"NEXTDECK_FAKE_STDOUT": "1"})
+        await plugin._main()
+        try:
+            await plugin.sync_now()
+            # state is "idle" before the worker starts — wait for the run itself
+            assert await wait_until(
+                lambda: len(read_transcript(transcript)) == 1, timeout=15)
+            assert await wait_until(lambda: plugin.status["last_sync_at"], timeout=15)
+            assert await wait_until(lambda: plugin.status["state"] == "idle")
+            assert not any("unreadable output" in l for l in log_lines(plugin))
+        finally:
+            await plugin._unload()
+    finally:
+        teardown(settings)
+
+
+def test_big_stdout_line():
+    asyncio.run(_bigstdout_body())
+
+
+async def _killpg_body():
+    mod, settings = setup_test("killpg")
+    try:
+        pids_path = os.path.join(settings, "pids.json")
+        a = os.path.join(settings, "A"); os.mkdir(a)
+        write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
+        plugin = make_plugin(mod, fake_env={
+            "NEXTDECK_FAKE_SPAWN": "1",
+            "NEXTDECK_FAKE_SLEEP": "30",
+            "NEXTDECK_FAKE_PIDS": pids_path,
+        })
+        await plugin._main()
+        try:
+            await plugin.sync_now()
+            assert await wait_until(lambda: os.path.exists(pids_path))
+            with open(pids_path, encoding="utf-8") as fh:
+                pids = json.load(fh)
+            await asyncio.sleep(0.2)   # let the process group settle
+            await plugin._unload()     # must killpg the whole group
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if (not alive(pids["parent"])
+                        and not any(alive(c) for c in pids["children"])):
+                    break
+                await asyncio.sleep(0.1)
+            assert not alive(pids["parent"]), "parent survived the killpg"
+            assert not any(alive(c) for c in pids["children"]), \
+                "grandchild survived the killpg (the flatpak route would orphan it)"
+        finally:
+            await plugin._unload()
+    finally:
+        teardown(settings)
+
+
+def test_killpg_on_unload():
+    asyncio.run(_killpg_body())
+
+
+# --------------------------------------------------------------------------
+# symlink handling
+# --------------------------------------------------------------------------
+
+def _make_link_tree(settings, with_target=True):
+    """Pair root with a directory link, a file link and a broken link."""
+    a = os.path.join(settings, "A"); os.mkdir(a)
+    os.mkdir(os.path.join(a, "realdir"))
+    with open(os.path.join(a, "realdir", "f.txt"), "w", encoding="utf-8") as fh:
+        fh.write("x")
+    target = os.path.join(settings, "target")
+    if with_target:
+        os.mkdir(target)
+        with open(os.path.join(target, "data.bin"), "w", encoding="utf-8") as fh:
+            fh.write("d")
+    os.symlink(target, os.path.join(a, "sub"))
+    os.symlink(os.path.join(target, "data.bin"), os.path.join(a, "flink"))
+    os.symlink(os.path.join(settings, "nope"), os.path.join(a, "broken"))
+    return a, target
+
+
+async def _symlink_sync_body():
+    mod, settings = setup_test("symsync")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a, target = _make_link_tree(settings)
+        write_config(mod, settings, make_config(
+            pairs=[pair("Docs", a, "/Docs")], follow_symlinks=True))
+
+        mkcol_calls = []
+
+        def fake_mkcol(url, user, password, dav_path):
+            mkcol_calls.append(dav_path)
+            return True, None
+        mod.symlinks.webdav_mkcol = fake_mkcol
+
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            await plugin.sync_now()
+            # main run + exactly one run for the directory link
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 2)
+            recs = read_transcript(transcript)
+            assert remote_of(recs[0]) == "/Docs" and recs[0]["argv"][-2] == a, \
+                "first run must sync the whole tree: {!r}".format(recs[0])
+            assert remote_of(recs[1]) == "/Docs/sub", \
+                "link run must map to the matching cloud subfolder: {!r}".format(recs[1])
+            assert recs[1]["argv"][-2] == target, \
+                "link run must sync the link's real target: {!r}".format(recs[1])
+            # the fake refuses symlink sources, so a transcript record at
+            # all proves both runs were fed real paths
+            assert not os.path.islink(recs[0]["argv"][-2])
+            assert not os.path.islink(recs[1]["argv"][-2])
+            # the fresh remote subfolder was ensured segment by segment
+            assert mkcol_calls == ["Docs", "Docs/sub"], mkcol_calls
+            logs = log_lines(plugin)
+            assert any("syncing target" in l and "sub" in l for l in logs), logs
+            assert any("file symlinks are not synced" in l and "flink" in l
+                       for l in logs), logs
+            assert any("broken link" in l and "broken" in l for l in logs), logs
+            assert await wait_until(lambda: plugin.status["state"] == "idle")
+            assert plugin.status["last_sync_at"], "success must stamp last_sync"
+        finally:
+            await plugin._unload()
+        await assert_no_stray_tasks()
+    finally:
+        teardown(settings)
+
+
+def test_symlink_sync():
+    asyncio.run(_symlink_sync_body())
+
+
+async def _symlink_mkcol_fail_body():
+    mod, settings = setup_test("symsync-mkcolfail")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a, _target = _make_link_tree(settings)
+        write_config(mod, settings, make_config(
+            pairs=[pair("Docs", a, "/Docs")], follow_symlinks=True))
+        mod.symlinks.webdav_mkcol = lambda url, user, password, dav_path: (
+            False, "HTTP 409 creating remote folder '{}'".format(dav_path))
+
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            await plugin.sync_now()
+            # only the main run happens: the link run is skipped
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
+            await asyncio.sleep(DEBOUNCE * 4)
+            assert len(read_transcript(transcript)) == 1, \
+                "a failed MKCOL must not schedule more runs"
+            assert await wait_until(lambda: plugin.status["state"] == "error")
+            assert any("HTTP 409" in l for l in log_lines(plugin))
+        finally:
+            await plugin._unload()
+    finally:
+        teardown(settings)
+
+
+def test_symlink_mkcol_failure():
+    asyncio.run(_symlink_mkcol_fail_body())
+
+
+async def _symlink_mkcol_cache_body():
+    mod, settings = setup_test("symsync-mkcolcache")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a, _target = _make_link_tree(settings)
+        write_config(mod, settings, make_config(
+            pairs=[pair("Docs", a, "/Docs")], follow_symlinks=True))
+        mkcol_calls = []
+
+        def fake_mkcol(url, user, password, dav_path):
+            mkcol_calls.append(dav_path)
+            return True, None
+        mod.symlinks.webdav_mkcol = fake_mkcol
+
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            # first sync: the fresh cloud folder is ensured segment by segment
+            await plugin.sync_now()
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 2)
+            assert mkcol_calls == ["Docs", "Docs/sub"], mkcol_calls
+            # second sync: the folder is cached — no MKCOL round-trips
+            await plugin.sync_now()
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 4)
+            assert mkcol_calls == ["Docs", "Docs/sub"], \
+                "cached remote folders must not be re-ensured: {}".format(mkcol_calls)
+            # a failed link run invalidates its cache entry (the folder may
+            # have been deleted server-side)
+            os.environ["NEXTDECK_FAKE_EXIT_PATH"] = "/Docs/sub"
+            await plugin.sync_now()
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 6)
+            assert mkcol_calls == ["Docs", "Docs/sub"], mkcol_calls
+            # the next sync re-ensures the dropped path
+            del os.environ["NEXTDECK_FAKE_EXIT_PATH"]
+            await plugin.sync_now()
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 8)
+            assert mkcol_calls == ["Docs", "Docs/sub", "Docs", "Docs/sub"], \
+                mkcol_calls
+        finally:
+            await plugin._unload()
+    finally:
+        teardown(settings)
+
+
+def test_symlink_mkcol_cache():
+    asyncio.run(_symlink_mkcol_cache_body())
+
+
+async def _symlink_mkcol_segments_body():
+    mod, settings = setup_test("symsync-mkcolseg")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a = os.path.join(settings, "A"); os.mkdir(a)
+        t1 = os.path.join(settings, "t1"); os.mkdir(t1)
+        t2 = os.path.join(settings, "t2"); os.mkdir(t2)
+        os.symlink(t1, os.path.join(a, "l1"))
+        os.symlink(t2, os.path.join(a, "l2"))
+        write_config(mod, settings, make_config(
+            pairs=[pair("Docs", a, "/Docs")], follow_symlinks=True))
+        mkcol_calls = []
+
+        def fake_mkcol(url, user, password, dav_path):
+            mkcol_calls.append(dav_path)
+            return True, None
+        mod.symlinks.webdav_mkcol = fake_mkcol
+
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            await plugin.sync_now()
+            # main run + one run per link
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 3)
+            # the shared cloud prefix is ensured once, not once per link
+            assert mkcol_calls == ["Docs", "Docs/l1", "Docs/l2"], mkcol_calls
+            # second sync: everything cached, no MKCOL round-trips
+            await plugin.sync_now()
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 6)
+            assert mkcol_calls == ["Docs", "Docs/l1", "Docs/l2"], mkcol_calls
+        finally:
+            await plugin._unload()
+    finally:
+        teardown(settings)
+
+
+def test_symlink_mkcol_segments():
+    asyncio.run(_symlink_mkcol_segments_body())
+
+
+async def _symlink_flatpak_body():
+    mod, settings = setup_test("symsync-flatpak")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a, target = _make_link_tree(settings)
+        write_config(mod, settings, make_config(
+            pairs=[pair("Docs", a, "/Docs")], follow_symlinks=True))
+        mod.symlinks.webdav_mkcol = lambda url, user, password, dav_path: (True, None)
+        # an argv[0] ending in "flatpak" triggers the sandbox route
+        fake_flatpak = os.path.join(settings, "flatpak")
+        shutil.copy(FAKE, fake_flatpak)
+        os.chmod(fake_flatpak, 0o755)
+        os.environ["NEXTDECK_FAKE_TRANSCRIPT"] = transcript
+
+        plugin = mod.Plugin(engine_binary=[fake_flatpak])
+        await plugin._main()
+        try:
+            await plugin.sync_now()
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 2)
+            recs = read_transcript(transcript)
+            main_fs = [x for x in recs[0]["argv"] if x.startswith("--filesystem=")]
+            link_fs = [x for x in recs[1]["argv"] if x.startswith("--filesystem=")]
+            assert main_fs == ["--filesystem={}".format(a)], recs[0]
+            assert link_fs == ["--filesystem={}".format(target)], \
+                "the link run must open its own target to the sandbox: {!r}".format(recs[1])
+        finally:
+            await plugin._unload()
+    finally:
+        teardown(settings)
+
+
+def test_symlink_flatpak_filesystem():
+    asyncio.run(_symlink_flatpak_body())
+
+
+async def _symlink_toggle_body():
+    mod, settings = setup_test("symltoggle")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a, target = _make_link_tree(settings)
+        write_config(mod, settings, make_config(
+            pairs=[pair("Docs", a, "/Docs")], follow_symlinks=False))
+        mod.symlinks.webdav_mkcol = lambda url, user, password, dav_path: (True, None)
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            w = plugin.watcher
+            # toggle off: links are left to the client — one run only, and
+            # no link runs are logged
+            await plugin.sync_now()
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
+            await asyncio.sleep(DEBOUNCE * 4)
+            assert len(read_transcript(transcript)) == 1, \
+                "the toggle must suppress link runs: {}".format(
+                    len(read_transcript(transcript)))
+            assert not any("syncing target" in l for l in log_lines(plugin))
+            # link targets are not watched while the toggle is off
+            assert target not in watched(w), watched(w)
+            # toggling back on rebuilds the watch tree and resumes link runs
+            await plugin.save_config(make_config(
+                pairs=[pair("Docs", a, "/Docs")], follow_symlinks=True))
+            assert await wait_until(lambda: target in watched(w), timeout=5), \
+                watched(w)
+            await plugin.sync_now()
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 3)
+            recs = read_transcript(transcript)
+            assert remote_of(recs[2]) == "/Docs/sub", recs[2]
+            assert recs[2]["argv"][-2] == target, recs[2]
+        finally:
+            await plugin._unload()
+        await assert_no_stray_tasks()
+    finally:
+        teardown(settings)
+
+
+def test_symlink_toggle():
+    asyncio.run(_symlink_toggle_body())
+
+async def _symlink_default_off_body():
+    mod, settings = setup_test("symsymdef")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a, target = _make_link_tree(settings)
+        # no follow_symlinks key anywhere: the validated default must be off
+        write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
+        assert mod.ConfigStore.defaults()["follow_symlinks"] is False
+        mod.symlinks.webdav_mkcol = lambda url, user, password, dav_path: (True, None)
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            assert target not in watched(plugin.watcher), watched(plugin.watcher)
+            await plugin.sync_now()
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
+            await asyncio.sleep(DEBOUNCE * 4)
+            assert len(read_transcript(transcript)) == 1, \
+                "the default must suppress link runs: {}".format(
+                    len(read_transcript(transcript)))
+            assert not any("syncing target" in l for l in log_lines(plugin))
+        finally:
+            await plugin._unload()
+        await assert_no_stray_tasks()
+    finally:
+        teardown(settings)
+
+
+def test_symlink_default_off():
+    asyncio.run(_symlink_default_off_body())
+
+
+async def _link_scope_body():
+    mod, settings = setup_test("linkscope")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a, target = _make_link_tree(settings)
+        write_config(mod, settings, make_config(
+            pairs=[pair("Docs", a, "/Docs")], follow_symlinks=True))
+        mod.symlinks.webdav_mkcol = lambda url, user, password, dav_path: (True, None)
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            w = plugin.watcher
+            assert target in watched(w), watched(w)
+            # a write inside the link target syncs ONLY that symlink: no
+            # main-tree run, no other links, no pair-wide follow-up
+            with open(os.path.join(target, "f.txt"), "w", encoding="utf-8") as fh:
+                fh.write("x")
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
+            rec = read_transcript(transcript)[0]
+            assert remote_of(rec) == "/Docs/sub", rec
+            assert rec["argv"][-2] == target, rec
+            await asyncio.sleep(DEBOUNCE * 4)
+            assert len(read_transcript(transcript)) == 1, \
+                "a link-target change must not schedule a pair-wide sync: {}" \
+                .format(len(read_transcript(transcript)))
+            # a write in the pair's real tree syncs the tree only: symlinks
+            # run when their own target changed (above) or on a full request
+            with open(os.path.join(a, "g.txt"), "w", encoding="utf-8") as fh:
+                fh.write("y")
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 2)
+            rec = read_transcript(transcript)[1]
+            assert remote_of(rec) == "/Docs" and rec["argv"][-2] == a, rec
+            await asyncio.sleep(DEBOUNCE * 4)
+            assert len(read_transcript(transcript)) == 2, \
+                "the tree-only run must not loop: {}" \
+                .format(len(read_transcript(transcript)))
+            # a full request (Sync Now) syncs the tree plus the links
+            await plugin.sync_now()
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 4)
+            recs = read_transcript(transcript)[2:]
+            assert remote_of(recs[0]) == "/Docs" and recs[0]["argv"][-2] == a, recs[0]
+            assert remote_of(recs[1]) == "/Docs/sub" and recs[1]["argv"][-2] == target, \
+                recs[1]
+            assert await wait_until(lambda: plugin.status["state"] == "idle")
+        finally:
+            await plugin._unload()
+        await assert_no_stray_tasks()
+    finally:
+        teardown(settings)
+
+
+def test_link_scoped_sync():
+    asyncio.run(_link_scope_body())
+
+
+async def _network_gate_body():
+    mod, settings = setup_test("net")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a, target = _make_link_tree(settings)
+        write_config(mod, settings, make_config(
+            pairs=[pair("Docs", a, "/Docs")], sync_on_boot=True,
+            follow_symlinks=True))
+        mod.symlinks.webdav_mkcol = lambda url, user, password, dav_path: (True, None)
+
+        # no network: the boot sync is deferred — nothing spawns, the
+        # scopes stay pending for the next request
+        mod.network.available = lambda: False
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            await asyncio.sleep(0.4)
+            assert not os.path.exists(transcript), \
+                "a deferred sync must not spawn nextcloudcmd"
+            assert plugin.engine.pending, "deferred scopes must stay pending"
+            assert plugin.status["state"] == "idle"
+            assert any("network unavailable" in l for l in log_lines(plugin))
+            # network back: the next request runs the deferred scopes
+            mod.network.available = lambda: True
+            await plugin.sync_now()
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 2)
+            recs = read_transcript(transcript)
+            assert remote_of(recs[0]) == "/Docs" and remote_of(recs[1]) == "/Docs/sub"
+            assert await wait_until(lambda: plugin.status["state"] == "idle")
+        finally:
+            await plugin._unload()
+        await assert_no_stray_tasks()
+    finally:
+        teardown(settings)
+
+
+def test_network_gate():
+    asyncio.run(_network_gate_body())
+
+
+async def _game_gate_body():
+    mod, settings = setup_test("game")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a = os.path.join(settings, "A"); os.mkdir(a)
+        write_config(mod, settings, make_config(
+            pairs=[pair("Docs", a, "/Docs")], sync_on_boot=True))
+        mod.symlinks.webdav_mkcol = lambda url, user, password, dav_path: (True, None)
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            # RPC validation
+            try:
+                await plugin.set_game_running("yes")
+                raise AssertionError("non-boolean game state accepted")
+            except mod.ConfigError:
+                pass
+            # no signal: the boot sync runs
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
+            assert await wait_until(lambda: plugin.status["state"] == "idle")
+            # the frontend signal gates: requests defer, nothing spawns
+            await plugin.set_game_running(True)
+            await plugin.sync_now()
+            await asyncio.sleep(0.3)
+            assert len(read_transcript(transcript)) == 1, \
+                "the game signal must defer: {}" \
+                .format(len(read_transcript(transcript)))
+            assert plugin.engine.pending and plugin.status["gaming"] is True
+            assert any("game running" in l for l in log_lines(plugin))
+            # game exited: the push runs the deferred catch-up at once
+            await plugin.set_game_running(False)
+            assert await wait_until(
+                lambda: len(read_transcript(transcript)) == 2, timeout=5)
+            assert await wait_until(lambda: plugin.status["gaming"] is False)
+            assert any("game exited" in l for l in log_lines(plugin))
+            assert plugin.status["last_sync_at"]
+        finally:
+            await plugin._unload()
+
+        # the toggle off resumes deferred scopes at once (save_config)
+        transcript2 = os.path.join(settings, "t2.jsonl")
+        write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
+        plugin2 = make_plugin(mod, transcript2)
+        await plugin2._main()
+        try:
+            await plugin2.set_game_running(True)
+            await plugin2.sync_now()
+            await asyncio.sleep(0.3)
+            assert not os.path.exists(transcript2), \
+                "a deferred sync must not spawn nextcloudcmd"
+            assert plugin2.engine.pending
+            await plugin2.save_config(make_config(
+                pairs=[pair("Docs", a, "/Docs")], pause_sync_on_game=False))
+            assert await wait_until(
+                lambda: len(read_transcript(transcript2)) == 1, timeout=5)
+            assert plugin2.status["gaming"] is False
+            assert any("pause-on-game disabled" in l for l in log_lines(plugin2))
+        finally:
+            await plugin2._unload()
+        await assert_no_stray_tasks()
+    finally:
+        teardown(settings)
+
+
+def test_game_gate():
+    asyncio.run(_game_gate_body())
+
+
+async def _notifications_body():
+    mod, settings = setup_test("notify")
+    try:
+        a, target = _make_link_tree(settings)
+        write_config(mod, settings, make_config(
+            pairs=[pair("Docs", a, "/Docs")], follow_symlinks=True))
+        mod.symlinks.webdav_mkcol = lambda url, user, password, dav_path: (True, None)
+        orig_emit = decky.emit
+        try:
+            # success: one notification per completed scope
+            events = []
+
+            async def fake_emit(event, *args):
+                events.append((event, args))
+
+            decky.emit = fake_emit
+            transcript = os.path.join(settings, "t.jsonl")
+            plugin = make_plugin(mod, transcript)
+            await plugin._main()
+            try:
+                # a pair scope runs tree + its links as ONE scope: one
+                # notification for the whole scope
+                await plugin.sync_now()
+                assert await wait_until(
+                    lambda: len(read_transcript(transcript)) == 2)
+                assert await wait_until(
+                    lambda: [args[0] for e, args in events
+                             if e == "nextdeck/synced"]
+                    == [{"pair": "Docs", "rel": None, "ok": True}])
+                # a change inside the link target syncs just that link —
+                # its own notification, with the link's rel path
+                with open(os.path.join(target, "f.txt"), "w",
+                          encoding="utf-8") as fh:
+                    fh.write("x")
+                assert await wait_until(
+                    lambda: len(read_transcript(transcript)) == 3)
+                assert await wait_until(
+                    lambda: {"pair": "Docs", "rel": "sub", "ok": True}
+                    in [args[0] for e, args in events
+                        if e == "nextdeck/synced"])
+            finally:
+                await plugin._unload()
+
+            # a failed sync notifies too, with ok=False
+            events2 = []
+
+            async def fake_emit2(event, *args):
+                events2.append((event, args))
+
+            decky.emit = fake_emit2
+            transcript2 = os.path.join(settings, "t2.jsonl")
+            plugin2 = make_plugin(mod, transcript2, {"NEXTDECK_FAKE_EXIT": "1"})
+            await plugin2._main()
+            try:
+                await plugin2.sync_now()
+                assert await wait_until(lambda: any(
+                    e == "nextdeck/synced"
+                    and args[0] == {"pair": "Docs", "rel": None, "ok": False}
+                    for e, args in events2))
+            finally:
+                await plugin2._unload()
+        finally:
+            decky.emit = orig_emit
+        await assert_no_stray_tasks()
+    finally:
+        teardown(settings)
+
+
+def test_sync_notifications():
+    asyncio.run(_notifications_body())
+
+
+async def _periodic_links_body():
+    mod, settings = setup_test("periolinks")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a, target = _make_link_tree(settings)
+        write_config(mod, settings, make_config(
+            sync_interval_value=1, sync_interval_unit="s",
+            pairs=[pair("Docs", a, "/Docs")], follow_symlinks=True))
+        mod.symlinks.webdav_mkcol = lambda url, user, password, dav_path: (True, None)
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            # the periodic tick is a full request: tree + every link
+            assert await wait_until(
+                lambda: len(read_transcript(transcript)) == 2, timeout=8)
+            recs = read_transcript(transcript)
+            assert remote_of(recs[0]) == "/Docs" and recs[0]["argv"][-2] == a
+            assert remote_of(recs[1]) == "/Docs/sub" and recs[1]["argv"][-2] == target
+            assert await wait_until(lambda: plugin.status["state"] == "idle")
+        finally:
+            await plugin._unload()
+        await assert_no_stray_tasks()
+    finally:
+        teardown(settings)
+
+
+def test_periodic_sync_includes_links():
+    asyncio.run(_periodic_links_body())
+
+
+def test_fake_no_symlink_follow():
+    """The fake mirrors the real client: a symlinked source is refused, so
+    the harness forces the backend to feed it real paths."""
+    with tempfile.TemporaryDirectory() as tmp:
+        real = os.path.join(tmp, "real"); os.mkdir(real)
+        link = os.path.join(tmp, "link")
+        os.symlink(real, link)
+        base = ["--non-interactive", "--silent", "--path", "/Docs"]
+        proc = subprocess.run(
+            [PY, FAKE] + base + [link, "https://cloud.example.com"],
+            capture_output=True, text=True)
+        assert proc.returncode != 0, "a symlinked source must be refused"
+        assert "refusing to follow symlink" in proc.stderr
+        # control: a real source runs fine
+        proc = subprocess.run(
+            [PY, FAKE] + base + [real, "https://cloud.example.com"],
+            capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+
+
+class _FakeWebDavHandler(BaseHTTPRequestHandler):
+    """MKCOL-only WebDAV endpoint for the _webdav_mkcol tests."""
+
+    created = []
+    attempts = []
+    last_auth = None
+
+    def do_MKCOL(self):
+        _FakeWebDavHandler.attempts.append(self.path)
+        if self.path.startswith("/remote.php/dav/files/deck/fail"):
+            self.send_response(500)
+            self.end_headers()
+            return
+        if self.path in _FakeWebDavHandler.created:
+            self.send_response(405)   # collection already exists
+            self.end_headers()
+            return
+        _FakeWebDavHandler.created.append(self.path)
+        _FakeWebDavHandler.last_auth = self.headers.get("Authorization")
+        self.send_response(201)
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        pass   # quiet
+
+
+def test_webdav_mkcol():
+    mod, settings = setup_test("webdav")
+    _FakeWebDavHandler.created = []
+    _FakeWebDavHandler.last_auth = None
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeWebDavHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = "http://127.0.0.1:{}".format(server.server_address[1])
+        cfg = {"url": base, "user": "deck", "password": PASSWORD}
+        ok, err = mod.symlinks.ensure_remote_dirs_sync(cfg, "/Docs/sub", set())
+        assert ok, err
+        assert _FakeWebDavHandler.created == [
+            "/remote.php/dav/files/deck/Docs",
+            "/remote.php/dav/files/deck/Docs/sub"], _FakeWebDavHandler.created
+        assert _FakeWebDavHandler.last_auth == "Basic " + base64.b64encode(
+            "{}:{}".format("deck", PASSWORD).encode("utf-8")).decode("ascii")
+        # re-running with a fresh cache: 405 (exists) counts as success
+        ok, err = mod.symlinks.ensure_remote_dirs_sync(cfg, "/Docs/sub", set())
+        assert ok, err
+        # a failing segment stops the walk; later segments are not attempted
+        ok, err = mod.symlinks.ensure_remote_dirs_sync(cfg, "/fail/x", set())
+        assert not ok and "HTTP 500" in err, (ok, err)
+        assert "/remote.php/dav/files/deck/fail/x" not in _FakeWebDavHandler.created
+        # shared segments are ensured once per cache, not once per path
+        shared = set()
+        before = len(_FakeWebDavHandler.attempts)
+        mod.symlinks.ensure_remote_dirs_sync(cfg, "/Docs/x", shared)
+        mod.symlinks.ensure_remote_dirs_sync(cfg, "/Docs/y", shared)
+        assert _FakeWebDavHandler.attempts[before:] == [
+            "/remote.php/dav/files/deck/Docs",
+            "/remote.php/dav/files/deck/Docs/x",
+            "/remote.php/dav/files/deck/Docs/y"], _FakeWebDavHandler.attempts
+        # URL quoting: spaces and unicode in segments are escaped
+        mod.symlinks.webdav_mkcol(base, "deck", PASSWORD, "Emu Saves/retro arch")
+        assert "/remote.php/dav/files/deck/Emu%20Saves/retro%20arch" in \
+            _FakeWebDavHandler.created, _FakeWebDavHandler.created
+    finally:
+        server.shutdown()
+        server.server_close()
+        teardown(settings)
+
+
+def test_ca_context():
+    mod, settings = setup_test("cactx")
+    try:
+        # no candidate exists: fail loudly, never trust the runtime defaults
+        mod.webdav.CA_FILE_CANDIDATES = ()
+        mod.webdav.CA_DIR_CANDIDATES = ()
+        mod.webdav.ca_context_cache = None
+        try:
+            mod.webdav.ca_context()
+        except OSError:
+            pass
+        else:
+            raise AssertionError("a missing CA store must raise, not default")
+        # a reachable store resolves once and is cached
+        cadir = os.path.join(settings, "cadir")
+        os.mkdir(cadir)
+        mod.webdav.CA_DIR_CANDIDATES = (cadir,)
+        mod.webdav.ca_context_cache = None
+        ctx = mod.webdav.ca_context()
+        assert isinstance(ctx, ssl.SSLContext)
+        assert mod.webdav.ca_context() is ctx, "the context resolves once and is cached"
+    finally:
+        teardown(settings)
+
+
+class _FakeWebDavBrowseHandler(BaseHTTPRequestHandler):
+    """PROPFIND-only endpoint for the folder-picker tests."""
+
+    tree = {}
+    requests = []
+    prefix = "d"   # namespace prefix the responses use ("d", or "" for none)
+
+    def _tag(self, name):
+        return "{}:{}".format(_FakeWebDavBrowseHandler.prefix, name) \
+            if _FakeWebDavBrowseHandler.prefix else name
+
+    def _response(self, href, is_dir):
+        t = self._tag
+        if is_dir:
+            res = "<{0}><{1} /></{0}>".format(t("resourcetype"), t("collection"))
+        else:
+            res = "<{0} />".format(t("resourcetype"))
+        return ("<{response}><{href}>{value}</{href}><{propstat}><{prop}>"
+                "{res}</{prop}><{status}>HTTP/1.1 200 OK</{status}>"
+                "</{propstat}></{response}>").format(
+            value=href, res=res,
+            response=t("response"), href=t("href"), propstat=t("propstat"),
+            prop=t("prop"), status=t("status"))
+
+    def do_PROPFIND(self):
+        _FakeWebDavBrowseHandler.requests.append({
+            "path": self.path,
+            "depth": self.headers.get("Depth"),
+            "auth": self.headers.get("Authorization"),
+        })
+        prefix = "/remote.php/dav/files/deck"
+        if not self.path.startswith(prefix):
+            self.send_response(404)
+            self.end_headers()
+            return
+        rel = unquote(self.path[len(prefix):]).strip("/")
+        segs = [s for s in rel.split("/") if s]
+        key = "/" + "/".join(segs) if segs else "/"
+        children = _FakeWebDavBrowseHandler.tree.get(key)
+        if children is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        t = self._tag
+        self_href = prefix + "/" + (rel + "/" if rel else "")
+        xml = ['<?xml version="1.0"?><{} xmlns:{}="DAV:">'.format(t("multistatus"), t("d"))
+               if self.prefix else
+               '<?xml version="1.0"?><{} xmlns="DAV:">'.format(t("multistatus")),
+               self._response(self_href, True)]
+        for name, is_dir in children:
+            xml.append(self._response(
+                self_href + name + ("/" if is_dir else ""), is_dir))
+        xml.append("</{}>".format(t("multistatus")))
+        body = "".join(xml).encode("utf-8")
+        self.send_response(207)
+        self.send_header("Content-Type", "text/xml; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        pass   # quiet
+
+
+_BROWSE_TREE = {
+    "/": [("Docs", True), ("Photos", True), ("notes.txt", False)],
+    "/Docs": [("sub", True), ("a.txt", False)],
+    "/Docs/sub": [("deep", True)],
+}
+
+
+def test_webdav_browse():
+    mod, settings = setup_test("browse")
+    _FakeWebDavBrowseHandler.tree = _BROWSE_TREE
+    _FakeWebDavBrowseHandler.requests = []
+    _FakeWebDavBrowseHandler.prefix = "d"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeWebDavBrowseHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = "http://127.0.0.1:{}".format(server.server_address[1])
+        cfg = {"url": base, "user": "deck", "password": PASSWORD}
+        # root listing: directories only, sorted, files filtered out
+        path, entries = mod.webdav.browse_sync(cfg, "/")
+        assert (path, entries) == ("/", ["Docs", "Photos"]), (path, entries)
+        # subfolder listing
+        path, entries = mod.webdav.browse_sync(cfg, "/Docs")
+        assert (path, entries) == ("/Docs", ["sub"]), (path, entries)
+        # duplicate slashes normalize to the same listing
+        path, entries = mod.webdav.browse_sync(cfg, "/Docs//")
+        assert (path, entries) == ("/Docs", ["sub"])
+        # depth-1 PROPFIND with Basic auth, never in the URL
+        last = _FakeWebDavBrowseHandler.requests[-1]
+        assert last["depth"] == "1"
+        assert last["auth"] == "Basic " + base64.b64encode(
+            "deck:{}".format(PASSWORD).encode("utf-8")).decode("ascii")
+        assert PASSWORD not in last["path"]
+        assert len(_FakeWebDavBrowseHandler.requests) == 3
+        # invalid paths are rejected before any request goes out
+        for bad in ("Docs", "/Docs/..", "/.."):
+            try:
+                mod.webdav.browse_sync(cfg, bad)
+                raise AssertionError("accepted invalid path {!r}".format(bad))
+            except mod.webdav.WebDavError:
+                pass
+        assert len(_FakeWebDavBrowseHandler.requests) == 3
+        # unknown folder: user-facing 404
+        try:
+            mod.webdav.browse_sync(cfg, "/Nope")
+            raise AssertionError("accepted a missing folder")
+        except mod.webdav.WebDavError as exc:
+            assert "404" in str(exc), str(exc)
+    finally:
+        server.shutdown()
+        server.server_close()
+        teardown(settings)
+
+
+def test_webdav_browse_no_prefix():
+    """A server emitting the DAV namespace without a prefix must parse too."""
+    mod, settings = setup_test("browse-noprefix")
+    _FakeWebDavBrowseHandler.tree = _BROWSE_TREE
+    _FakeWebDavBrowseHandler.requests = []
+    _FakeWebDavBrowseHandler.prefix = ""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeWebDavBrowseHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = "http://127.0.0.1:{}".format(server.server_address[1])
+        cfg = {"url": base, "user": "deck", "password": PASSWORD}
+        path, entries = mod.webdav.browse_sync(cfg, "/Docs")
+        assert (path, entries) == ("/Docs", ["sub"]), (path, entries)
+    finally:
+        _FakeWebDavBrowseHandler.prefix = "d"
+        server.shutdown()
+        server.server_close()
+        teardown(settings)
+
+
+def test_backend_imports_without_xml():
+    """The ArmadaOS loader's frozen runtime ships without the xml package:
+    no backend module may import it (the PROPFIND parser is a string scan)."""
+    import sys
+
+    class _NoXml:
+        def find_spec(self, name, path=None, target=None):
+            if name == "xml" or name.startswith("xml."):
+                raise ImportError("No module named {!r}".format(name))
+            return None
+
+    def _purge():
+        for name in [n for n in sys.modules
+                     if n == "backend" or n.startswith("backend.")]:
+            del sys.modules[name]
+
+    blocker = _NoXml()
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    sys.meta_path.insert(0, blocker)
+    _purge()
+    try:
+        import backend.config      # noqa: F401
+        import backend.engine      # noqa: F401
+        import backend.logring     # noqa: F401
+        import backend.network     # noqa: F401
+        import backend.nextcloudcmd  # noqa: F401
+        import backend.scheduler   # noqa: F401
+        import backend.symlinks    # noqa: F401
+        import backend.watcher     # noqa: F401
+        import backend.webdav      # noqa: F401
+    finally:
+        sys.meta_path.remove(blocker)
+        _purge()
+
+
+async def _browse_rpc_body():
+    mod, settings = setup_test("browse-rpc")
+    _FakeWebDavBrowseHandler.tree = _BROWSE_TREE
+    _FakeWebDavBrowseHandler.requests = []
+    _FakeWebDavBrowseHandler.prefix = "d"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeWebDavBrowseHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = "http://127.0.0.1:{}".format(server.server_address[1])
+    try:
+        plugin = make_plugin(mod)
+        await plugin._main()
+        try:
+            # not configured yet: user-facing rejection, no request sent
+            try:
+                await plugin.browse_remote("/")
+                raise AssertionError("browse accepted without server settings")
+            except mod.ConfigError as exc:
+                assert "server settings" in str(exc), str(exc)
+            assert not _FakeWebDavBrowseHandler.requests
+            # saved settings: the picker listing comes back
+            await plugin.save_config(make_config(url=base))
+            result = await plugin.browse_remote("/Docs")
+            assert result == {"path": "/Docs", "entries": ["sub"]}, result
+            result = await plugin.browse_remote("/")
+            assert result["entries"] == ["Docs", "Photos"], result
+        finally:
+            await plugin._unload()
+        await assert_no_stray_tasks()
+    finally:
+        server.shutdown()
+        server.server_close()
+        teardown(settings)
+
+
+def test_browse_rpc():
+    asyncio.run(_browse_rpc_body())
+
+
+def _gen_selfsigned_cert(directory):
+    """Self-signed cert/key for localhost + 127.0.0.1 (openssl, dev-only)."""
+    cert = os.path.join(directory, "cert.pem")
+    key = os.path.join(directory, "key.pem")
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048",
+         "-keyout", key, "-out", cert, "-days", "1", "-nodes",
+         "-subj", "/CN=localhost",
+         "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"],
+        check=True, capture_output=True)
+    return cert
+
+
+def test_webdav_mkcol_https():
+    """The MKCOL TLS path: the probed CA store decides trust."""
+    if not shutil.which("openssl"):
+        print("    (skipped: openssl not available)")
+        return
+    mod, settings = setup_test("webdav-tls")
+    _FakeWebDavHandler.created = []
+    _FakeWebDavHandler.last_auth = None
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeWebDavHandler)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(certfile=_gen_selfsigned_cert(settings),
+                        keyfile=os.path.join(settings, "key.pem"))
+    server.socket = tls.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = "https://127.0.0.1:{}".format(server.server_address[1])
+    try:
+        # the self-signed cert is trusted when it is a probe candidate
+        mod.webdav.CA_FILE_CANDIDATES = (os.path.join(settings, "cert.pem"),)
+        mod.webdav.ca_context_cache = None
+        ok, err = mod.symlinks.webdav_mkcol(base, "deck", PASSWORD, "Docs")
+        assert ok, err
+        assert _FakeWebDavHandler.created == ["/remote.php/dav/files/deck/Docs"]
+        # without any candidate the run fails loudly — no runtime-default trust
+        mod.webdav.CA_FILE_CANDIDATES = ()
+        mod.webdav.CA_DIR_CANDIDATES = ()
+        mod.webdav.ca_context_cache = None
+        ok, err = mod.symlinks.webdav_mkcol(base, "deck", PASSWORD, "Docs2")
+        assert not ok and "ca store" in err.lower(), err
+    finally:
+        server.shutdown()
+        server.server_close()
+        teardown(settings)
+
+
+async def _watcher_symlink_body():
+    mod, settings = setup_test("watchlink")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a = os.path.join(settings, "A"); os.mkdir(a)
+        os.mkdir(os.path.join(a, "sub"))
+        target = os.path.join(settings, "target"); os.mkdir(target)
+        os.mkdir(os.path.join(target, "inner"))
+        os.symlink(target, os.path.join(a, "link"))
+        write_config(mod, settings, make_config(
+            pairs=[pair("Docs", a, "/Docs")], follow_symlinks=True))
+        mod.symlinks.webdav_mkcol = lambda url, user, password, dav_path: (True, None)
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            w = plugin.watcher
+            # the link's target is watched through its real path, subtree included
+            assert target in watched(w), watched(w)
+            assert os.path.join(target, "inner") in watched(w), watched(w)
+            # a link created later is picked up too (the kernel does not
+            # set IN_ISDIR for symlinks)
+            target2 = os.path.join(settings, "target2"); os.mkdir(target2)
+            os.symlink(target2, os.path.join(a, "link2"))
+            assert await wait_until(lambda: target2 in watched(w), timeout=5), \
+                watched(w)
+            # a write inside the target schedules only that link's sync
+            before = len(read_transcript(transcript))
+            with open(os.path.join(target, "f.txt"), "w", encoding="utf-8") as fh:
+                fh.write("z")
+            assert await wait_until(
+                lambda: len(read_transcript(transcript)) > before)
+            # deleting the target dir drops its watches
+            shutil.rmtree(target)
+            assert await wait_until(
+                lambda: target not in watched(w), timeout=5)
+            assert a in watched(w) and os.path.join(a, "sub") in watched(w)
+        finally:
+            await plugin._unload()
+        await assert_no_stray_tasks()
+    finally:
+        teardown(settings)
+
+
+def test_watcher_symlinks():
+    asyncio.run(_watcher_symlink_body())
+
+
+# --------------------------------------------------------------------------
+# watcher
+# --------------------------------------------------------------------------
+
+async def _watcher_body():
+    mod, settings = setup_test("watcher")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a = os.path.join(settings, "A")
+        sub1 = os.path.join(a, "sub1")
+        sub2 = os.path.join(a, "sub2")
+        os.makedirs(sub1)
+        os.makedirs(sub2)
+        b = os.path.join(settings, "B"); os.mkdir(b)
+        pairs = [pair("Docs", a, "/Docs"), pair("Photos", b, "/Photos")]
+        write_config(mod, settings, make_config(pairs=pairs))
+        fd_base = fd_count()
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            w = plugin.watcher
+            assert w.ino is not None and w.available
+            assert watched(w) == {a, sub1, sub2, b}, watched(w)
+            assert plugin.status["watcher"] == "on"
+            assert fd_count() == fd_base + 1 + sched_fd(plugin)
+
+            # burst -> exactly one debounced sync
+            f1 = os.path.join(a, "f1.txt")
+            open(f1, "w").write("x")
+            open(os.path.join(sub1, "f2.txt"), "w").write("y")
+            os.remove(f1)
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
+            await asyncio.sleep(DEBOUNCE * 3)
+            assert len(read_transcript(transcript)) == 1, \
+                "burst must coalesce into one run"
+
+            # new subdirectory is auto-watched
+            new = os.path.join(a, "new")
+            os.mkdir(new)
+            assert await wait_until(lambda: new in watched(w), timeout=5)
+
+            # a change inside it syncs again
+            before = len(read_transcript(transcript))
+            open(os.path.join(new, "f3.txt"), "w").write("z")
+            assert await wait_until(
+                lambda: len(read_transcript(transcript)) > before)
+            await asyncio.sleep(DEBOUNCE * 3)
+            assert all(remote_of(r) == "/Docs" for r in read_transcript(transcript))
+
+            # deleting a watched subtree drops its watches
+            shutil.rmtree(sub1)
+            assert await wait_until(
+                lambda: not any(p == sub1 or p.startswith(sub1 + os.sep)
+                                for p in watched(w)), timeout=5)
+            assert a in watched(w) and sub2 in watched(w)
+            assert any("dropped" in l and "watch" in l for l in log_lines(plugin))
+            assert fd_count() == fd_base + 1 + sched_fd(plugin), "dropping watches must not leak fds"
+
+            # toggle off/on via save_config
+            await plugin.save_config(make_config(pairs=pairs, watch_changes=False))
+            assert w.ino is None and not w._wds
+            assert plugin.status["watcher"] == "off"
+            assert fd_count() == fd_base + sched_fd(plugin), "disarm must close the inotify fd"
+            await plugin.save_config(make_config(pairs=pairs, watch_changes=True))
+            assert w.ino is not None and a in watched(w)
+            assert plugin.status["watcher"] == "on"
+            assert fd_count() == fd_base + 1 + sched_fd(plugin), "re-arm must open exactly one new fd"
+        finally:
+            await plugin._unload()
+        assert fd_count() == fd_base
+        await assert_no_stray_tasks()
+    finally:
+        teardown(settings)
+
+
+def test_watcher():
+    asyncio.run(_watcher_body())
+
+
+async def _unavailable_body():
+    mod, settings = setup_test("unavail")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a = os.path.join(settings, "A"); os.mkdir(a)
+        write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
+
+        def boom():
+            raise OSError("proc not mounted")
+
+        mod.watcher.inotify_limits = boom
+        fd_base = fd_count()
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            assert not plugin.watcher.available
+            assert plugin.watcher.ino is None
+            assert plugin.status["watcher"] == "unavailable"
+            assert any("watcher disabled" in l for l in log_lines(plugin))
+            assert fd_count() == fd_base + sched_fd(plugin)
+            # degraded mode: manual sync still works
+            await plugin.sync_now()
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
+            assert plugin.status["last_sync_at"]
+        finally:
+            await plugin._unload()
+    finally:
+        teardown(settings)
+
+
+def test_watcher_unavailable():
+    asyncio.run(_unavailable_body())
+
+
+async def _overflow_body():
+    mod, settings = setup_test("overflow")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a = os.path.join(settings, "A"); os.mkdir(a)
+        b = os.path.join(settings, "B"); os.mkdir(b)
+        write_config(mod, settings, make_config(
+            pairs=[pair("Docs", a, "/Docs"), pair("Photos", b, "/Photos")]))
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            plugin.watcher._on_overflow()
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 2)
+            assert sorted(remote_of(r) for r in read_transcript(transcript)) == \
+                ["/Docs", "/Photos"]
+            assert any("overflow" in l for l in log_lines(plugin))
+        finally:
+            await plugin._unload()
+    finally:
+        teardown(settings)
+
+
+def test_overflow_resync():
+    asyncio.run(_overflow_body())
+
+
+# --------------------------------------------------------------------------
+# scheduler
+# --------------------------------------------------------------------------
+
+async def _scheduler_body():
+    mod, settings = setup_test("sched")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a = os.path.join(settings, "A"); os.mkdir(a)
+        pairs = [pair("Docs", a, "/Docs")]
+        write_config(mod, settings, make_config(
+            sync_interval_value=1, sync_interval_unit="s", pairs=pairs))
+        plugin = make_plugin(mod, transcript)
+        t0 = time.monotonic()
+        await plugin._main()
+        try:
+            assert await wait_until(
+                lambda: len(read_transcript(transcript)) == 1, timeout=5)
+            elapsed = time.monotonic() - t0
+            assert elapsed >= 0.9, \
+                "first tick fired at {:.2f}s (interval 1 s)".format(elapsed)
+
+            # ticks landing mid-run are dropped (no pile-up)
+            os.environ["NEXTDECK_FAKE_SLEEP"] = "3"
+            plugin.engine.request(["Docs"])
+            assert plugin.engine.running
+            plugin.scheduler._tick()
+            plugin.scheduler._tick()
+            await asyncio.sleep(0.1)
+            assert len(read_transcript(transcript)) == 1, \
+                "mid-run ticks must be skipped"
+
+            # restart() picks up the new interval
+            await plugin.save_config(make_config(
+                sync_interval_value=30, sync_interval_unit="m", pairs=pairs))
+            assert any("interval set to 30 m" in l for l in log_lines(plugin))
+        finally:
+            await plugin._unload()
+        assert len(read_transcript(transcript)) == 1, \
+            "the killed mid-run must not produce a transcript record"
+    finally:
+        teardown(settings)
+
+
+def test_scheduler():
+    asyncio.run(_scheduler_body())
+
+
+# --------------------------------------------------------------------------
+# pair / config RPCs
+# --------------------------------------------------------------------------
+
+async def _rpcs_body():
+    mod, settings = setup_test("rpcs")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a = os.path.join(settings, "A"); os.mkdir(a)
+        b = os.path.join(settings, "B"); os.mkdir(b)
+        write_config(mod, settings, make_config())
+        fd_base = fd_count()
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            # add: empty row, persisted
+            row = await plugin.add_pair("Docs")
+            assert row == {"name": "Docs", "local": "", "remote_path": ""}
+            with open(plugin.config_store.path, encoding="utf-8") as fh:
+                assert json.load(fh)["pairs"][-1]["name"] == "Docs"
+            try:
+                await plugin.add_pair("Docs")
+                raise AssertionError("duplicate pair name accepted")
+            except mod.ConfigError:
+                pass
+
+            # update local -> watcher covers the new root; change swaps it
+            await plugin.update_pair(0, {"local": a, "remote_path": "/Docs"})
+            assert a in watched(plugin.watcher)
+            await plugin.update_pair(0, {"local": b})
+            assert b in watched(plugin.watcher) and a not in watched(plugin.watcher)
+
+            # index/type guards
+            for bad_idx in (-1, 5, True):
+                try:
+                    await plugin.update_pair(bad_idx, {})
+                    raise AssertionError("accepted bad idx {!r}".format(bad_idx))
+                except mod.ConfigError:
+                    pass
+            try:
+                await plugin.update_pair(0, "nope")
+                raise AssertionError("accepted non-dict patch")
+            except mod.ConfigError:
+                pass
+
+            # save_config: empty password keeps the saved one; status emitted
+            events = []
+            orig_emit = decky.emit
+
+            async def fake_emit(event, *args):
+                events.append(event)
+
+            decky.emit = fake_emit
+            try:
+                # empty password in the payload must keep the saved one
+                await plugin.save_config(make_config(
+                    sync_interval_value=30,
+                    password="",
+                    pairs=[pair("Docs", b, "/Docs")]))
+                await asyncio.sleep(0.05)   # let the scheduled status emit run
+            finally:
+                decky.emit = orig_emit
+            with open(plugin.config_store.path, encoding="utf-8") as fh:
+                on_disk = json.load(fh)
+            assert on_disk["password"] == PASSWORD, \
+                "empty password must keep the saved one; on-disk: {!r}".format(on_disk)
+            assert on_disk["sync_interval_value"] == 30
+            assert "nextdeck/status" in events, "save_config must emit status"
+            assert any("interval set to 30 m" in l for l in log_lines(plugin))
+
+            # mid-run save: the in-flight run keeps its request-time snapshot
+            os.environ["NEXTDECK_FAKE_SLEEP"] = "2"
+            await plugin.sync_now()
+            assert plugin.engine.running
+            await asyncio.sleep(0.3)
+            await plugin.save_config(make_config(
+                url="https://other.example.com",
+                pairs=[pair("Docs", b, "/Docs")]))
+            assert await wait_until(
+                lambda: len(read_transcript(transcript)) == 1, timeout=10)
+            rec = read_transcript(transcript)[0]
+            assert rec["argv"][-1] == "https://cloud.example.com", \
+                "in-flight run must keep its request-time url"
+            assert rec["argv"][-2] == b, \
+                "in-flight run must keep its request-time local dir"
+
+            # remove
+            await plugin.remove_pair(0)
+            assert not plugin.config["pairs"]
+            assert not watched(plugin.watcher)
+            assert plugin.status["watcher"] == "off"
+            try:
+                await plugin.remove_pair(0)
+                raise AssertionError("out-of-range remove accepted")
+            except mod.ConfigError:
+                pass
+        finally:
+            await plugin._unload()
+        assert fd_count() == fd_base
+        await assert_no_stray_tasks()
+    finally:
+        teardown(settings)
+
+
+def test_pair_rpcs():
+    asyncio.run(_rpcs_body())
+
+
+# --------------------------------------------------------------------------
+# lifecycle
+# --------------------------------------------------------------------------
+
+async def _unload_body():
+    mod, settings = setup_test("unload")
+    try:
+        transcript = os.path.join(settings, "t.jsonl")
+        a = os.path.join(settings, "A"); os.mkdir(a)
+        write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
+        fd_base = fd_count()
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        await plugin.sync_now()
+        assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
+        await plugin._unload()
+        assert fd_count() == fd_base, "unload must close every fd"
+        await asyncio.sleep(0.05)
+        await assert_no_stray_tasks()
+        assert any("plugin unloaded" in l for l in log_lines(plugin))
+        assert not any(f.startswith("sync.log") for f in os.listdir(settings))
+    finally:
+        teardown(settings)
+
+
+def test_clean_unload():
+    asyncio.run(_unload_body())
+
+
+def strip_comments(src):
+    """Source with comments and docstrings/strings removed (for greps)."""
+    import io
+    import tokenize
+    out = []
+    for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+        if tok.type in (tokenize.COMMENT, tokenize.STRING):
+            continue
+        out.append(tok.string)
+    return " ".join(out)
+
+
+def test_static_greps():
+    sources = [os.path.join(ROOT, "main.py")]
+    sources += sorted(glob.glob(os.path.join(ROOT, "backend", "*.py")))
+    assert sources, "no backend sources found"
+    code = ""
+    for path in sources:
+        with open(path, encoding="utf-8") as fh:
+            src = fh.read()
+        assert re.search(r"^\s*(import|from)\s+threading", src, re.M) is None, \
+            "backend must never import threading ({})".format(path)
+        code += strip_comments(src) + "\n"
+    assert "time.sleep(" not in code and "asyncio.sleep(" not in code, \
+        "no sleep-polling loops allowed"
+    assert code.count("create_subprocess_exec") == 1, \
+        "exactly one subprocess call site"
+    assert "find_library" not in code, \
+        "libc must load by soname, never find_library"
+    assert "os.system(" not in code and "Popen(" not in code
+    with open(os.path.join(ROOT, "src", "index.tsx"), encoding="utf-8") as fh:
+        fe = fh.read()
+    assert "setInterval" not in fe and "setTimeout" not in fe, \
+        "frontend must be event-driven only"
+
+
+# --------------------------------------------------------------------------
+# runner
+# --------------------------------------------------------------------------
+
+TESTS = [
+    test_config_roundtrip,
+    test_config_validation,
+    test_symlink_and_corrupt_config,
+    test_log_buffer,
+    test_sync_engine,
+    test_sync_failure,
+    test_sync_on_boot,
+    test_echo_guard,
+    test_big_stdout_line,
+    test_killpg_on_unload,
+    test_symlink_sync,
+    test_symlink_mkcol_failure,
+    test_symlink_mkcol_cache,
+    test_symlink_mkcol_segments,
+    test_symlink_flatpak_filesystem,
+    test_symlink_toggle,
+    test_symlink_default_off,
+    test_link_scoped_sync,
+    test_network_gate,
+    test_game_gate,
+    test_sync_notifications,
+    test_periodic_sync_includes_links,
+    test_fake_no_symlink_follow,
+    test_webdav_mkcol,
+    test_webdav_mkcol_https,
+    test_ca_context,
+    test_webdav_browse,
+    test_webdav_browse_no_prefix,
+    test_backend_imports_without_xml,
+    test_browse_rpc,
+    test_watcher,
+    test_watcher_symlinks,
+    test_watcher_unavailable,
+    test_overflow_resync,
+    test_scheduler,
+    test_pair_rpcs,
+    test_clean_unload,
+    test_static_greps,
+]
+
+
+def run_all():
+    failed = []
+    for test in TESTS:
+        print("--- {} ...".format(test.__name__), flush=True)
+        try:
+            test()
+            print("    OK", flush=True)
+        except Exception:
+            failed.append(test.__name__)
+            traceback.print_exc()
+    if failed:
+        print("FAILED: {}".format(", ".join(failed)), file=sys.stderr)
+        raise SystemExit(1)
+    print("all {} tests passed".format(len(TESTS)))
+
+
+if __name__ == "__main__":
+    run_all()

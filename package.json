@@ -1,0 +1,42 @@
+{
+  "name": "next-deck",
+  "version": "0.9.0",
+  "description": "Decky plugin: sync local folders with a Nextcloud server via nextcloudcmd (manual, periodic and inotify-driven)",
+  "type": "module",
+  "scripts": {
+    "build": "pnpm run sync-armada && rollup -c",
+    "watch": "pnpm run sync-armada && rollup -c -w",
+    "test": "pnpm run sync-armada && tsc -p tsconfig.json --noEmit --skipLibCheck",
+    "sync-armada": "rm -rf src/armada-control && mkdir -p src/armada-control && while IFS= read -r f || [ -n \"$f\" ]; do mkdir -p src/armada-control/$(dirname $f) && cp ../armada-decky/armada-control/src/$f src/armada-control/$f; done < dev/armada-files.txt"
+  },
+  "keywords": [
+    "decky",
+    "plugin",
+    "nextcloud",
+    "sync",
+    "steam-deck"
+  ],
+  "author": "reddragonmps",
+  "license": "GPL-2.0-or-later",
+  "devDependencies": {
+    "@decky/rollup": "^1.0.2",
+    "@decky/ui": "^4.16.5",
+    "@rollup/rollup-linux-x64-musl": "^4.53.3",
+    "@types/react": "19.1.1",
+    "@types/react-dom": "19.1.1",
+    "rollup": "^4.53.3",
+    "typescript": "^5.6.2"
+  },
+  "dependencies": {
+    "@decky/api": "^1.1.3",
+    "tslib": "^2.7.0"
+  },
+  "pnpm": {
+    "peerDependencyRules": {
+      "ignoreMissing": [
+        "react",
+        "react-dom"
+      ]
+    }
+  }
+}

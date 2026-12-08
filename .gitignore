@@ -1,0 +1,27 @@
+node_modules/
+dist/
+.dev/
+__pycache__/
+*.pyc
+
+# synced frontend dependency (build artifact — pnpm run sync-armada)
+src/armada-control/
+
+# release zips (build artifacts)
+/next-deck-*.zip
+
+# editors / OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# loader internals
+decky_plugin.py
+backend/out/
+out/
+cli/
+.yalc/
+yalc.lock
+.direnv/

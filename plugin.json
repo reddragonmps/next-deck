@@ -1,0 +1,11 @@
+{
+  "name": "Next Deck",
+  "author": "reddragonmps",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["nextcloud", "sync"],
+    "description": "Sync local folders with a Nextcloud server using nextcloudcmd: manual, periodic and filesystem-change driven.",
+    "image": "https://opengraph.githubassets.com/1/reddragonmps/next-deck"
+  }
+}

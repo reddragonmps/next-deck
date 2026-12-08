@@ -1,0 +1,60 @@
+export const en = {
+  "common.loading": "Loading",
+  "common.loadingSettings": "Loading settings",
+  "common.loadError": "Could not load settings",
+  "common.retry": "Retry",
+  "common.cancel": "Cancel",
+  "common.close": "Close",
+  "common.never": "never",
+
+  "navigation.tabs": "Tabs",
+
+  "tab.sync": "Sync",
+  "tab.folders": "Folders",
+  "tab.server": "Server",
+  "tab.config": "Settings",
+
+  "sync.now": "Sync Now",
+  "sync.logs": "Show Logs",
+  "sync.lastSync": "Last sync: {value}",
+  "sync.syncing": "Syncing{pair}{queued}…",
+  "sync.queued": " ({count} queued)",
+  "sync.watcherUnavailable": "Filesystem watcher unavailable on this system — manual and periodic sync still work.",
+  "sync.failed": "Sync failed{pair} — see logs",
+  "sync.gamePaused": "Sync paused — a game is running",
+
+  "notify.synced": "{pair} synced",
+  "notify.syncedLink": "{pair}/{rel} synced",
+  "notify.failed": "{pair}: sync failed — see logs",
+  "notify.failedLink": "{pair}/{rel}: sync failed — see logs",
+
+  "folders.emptyList": "No folders yet — add one below.",
+  "folders.newName": "New folder name",
+  "folders.add": "Add folder",
+  "folders.remove": "Remove folder",
+  "folders.pickFolder": "Pick folder",
+  "folders.browseCloud": "Browse cloud folders",
+  "folders.pickerTitle": "Select cloud folder",
+  "folders.selectHere": "Select this folder",
+  "folders.up": "Up one level",
+  "folders.empty": "(no subfolders)",
+  "folders.confirmRemoveTitle": "Remove folder?",
+  "folders.confirmRemoveBody": "Remove \"{name}\" from the sync list? The local files are not deleted.",
+
+  "config.user": "User",
+  "config.password": "Use app password",
+  "config.url": "URL - https://your.nextcloud.server",
+  "config.syncEvery": "Sync every",
+  "config.watchChanges": "Sync on directory change",
+  "config.followSymlinks": "Follow symlinks",
+  "config.syncOnBoot": "Sync on boot",
+  "config.pauseOnGame": "Pause sync during gameplay",
+  "config.save": "Save",
+  "config.saved": "Configuration saved",
+  "config.intervalInvalid": "Sync interval must be a whole number of at least 1",
+
+  "logs.title": "Logs",
+  "logs.empty": "(no log lines yet)",
+} as const;
+
+export type TranslationKey = keyof typeof en;
