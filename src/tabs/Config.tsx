@@ -1,9 +1,8 @@
 import type { CSSProperties } from "react";
 import { Dropdown, Field, PanelSection, TextField } from "@decky/ui";
-import { toaster } from "@decky/api";
 import { saveConfig } from "../backend";
 import { t } from "../i18n";
-import { errMsg, toastError } from "../lib/ui";
+import { errMsg, toast, toastError } from "../lib/ui";
 import type { Config, IntervalUnit } from "../types";
 import { theme } from "../armada-control/theme";
 import { ButtonRow, ControlRow, ToggleRow } from "../armada-control/components/widgets";
@@ -44,6 +43,27 @@ export function draftsFromConfig(config: Config): ConfigDrafts {
 
 const UNITS: IntervalUnit[] = ["s", "m", "h"];
 
+function ServerField({ label, value, onChange, isPassword = false }: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  isPassword?: boolean;
+}) {
+  return (
+    <ControlRow>
+      <Field bottomSeparator="standard" childrenLayout="below">
+        <TextField
+          placeholder={label}
+          aria-label={label}
+          bIsPassword={isPassword}
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+        />
+      </Field>
+    </ControlRow>
+  );
+}
+
 interface SettingsTabProps {
   drafts: ConfigDrafts;
   setDrafts: (patch: Partial<ConfigDrafts>) => void;
@@ -54,7 +74,7 @@ interface SettingsTabProps {
 function saveSettings(drafts: ConfigDrafts, config: Config, onSaved: () => void) {
   return async () => {
     const value = Number.parseInt(drafts.intervalValue, 10);
-    if (!Number.isInteger(value) || value < 1) {
+    if (!Number.isInteger(value) || value < 0) {
       toastError(t("config.intervalInvalid"));
       return;
     }
@@ -71,7 +91,7 @@ function saveSettings(drafts: ConfigDrafts, config: Config, onSaved: () => void)
         pause_sync_on_game: drafts.pauseOnGame,
         pairs: config.pairs,
       });
-      toaster.toast({ title: "Next Deck", body: t("config.saved") });
+      toast(t("config.saved"));
       onSaved();
     } catch (error) { toastError(errMsg(error)); }
   };
@@ -81,37 +101,12 @@ export function ServerTab({ drafts, setDrafts, config, onSaved }: SettingsTabPro
   const onSave = saveSettings(drafts, config, onSaved);
   return (
     <PanelSection>
-      <ControlRow>
-        <Field bottomSeparator="standard" childrenLayout="below">
-          <TextField
-            placeholder={t("config.user")}
-            aria-label={t("config.user")}
-            value={drafts.user}
-            onChange={(event) => setDrafts({ user: event.target.value })}
-          />
-        </Field>
-      </ControlRow>
-      <ControlRow>
-        <Field bottomSeparator="standard" childrenLayout="below">
-          <TextField
-            bIsPassword
-            placeholder={t("config.password")}
-            aria-label={t("config.password")}
-            value={drafts.password}
-            onChange={(event) => setDrafts({ password: event.target.value })}
-          />
-        </Field>
-      </ControlRow>
-      <ControlRow>
-        <Field bottomSeparator="standard" childrenLayout="below">
-          <TextField
-            placeholder={t("config.url")}
-            aria-label={t("config.url")}
-            value={drafts.url}
-            onChange={(event) => setDrafts({ url: event.target.value })}
-          />
-        </Field>
-      </ControlRow>
+      <ServerField label={t("config.user")} value={drafts.user}
+                   onChange={(user) => setDrafts({ user })} />
+      <ServerField label={t("config.password")} value={drafts.password} isPassword
+                   onChange={(password) => setDrafts({ password })} />
+      <ServerField label={t("config.url")} value={drafts.url}
+                   onChange={(url) => setDrafts({ url })} />
       <ButtonRow variant="primary" layout="below" bottomSeparator="none" onClick={onSave}>
         {t("config.save")}
       </ButtonRow>

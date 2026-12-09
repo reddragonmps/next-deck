@@ -44,6 +44,7 @@ re-arm itself after every fire, which keeps the tick path free of state.
 ## Interval
 
 `sync_interval_value` × unit seconds (`INTERVAL_UNITS` from config.py:
-s=1, m=60, h=3600); validation guarantees ≥ 1 s. The interval is logged
-when set ("periodic sync: interval set to N unit") — one of the
-first-boot log lines.
+s=1, m=60, h=3600); validation guarantees 0 (disabled) or ≥ 30 s. A 0
+interval disarms the timer (`timerfd_settime` with both fields zero) and
+logs "periodic sync: disabled"; a nonzero interval logs "periodic sync:
+interval set to N unit" — one of the first-boot log lines.

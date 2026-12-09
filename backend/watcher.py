@@ -5,6 +5,7 @@ real tree, or a ("link", pair, rel) tuple for changes inside a directory
 symlink's target — those sync only the changed symlink, not the whole pair.
 """
 import asyncio
+import errno
 import os
 
 from backend import symlinks
@@ -71,7 +72,7 @@ class InotifyWatcher:
         self._max_watches = max_w
         log.log("inotify limits: max_user_watches={} max_queued_events={}".format(
             max_w, max_q))
-        if not self._plugin.config.get("watch_changes", True):
+        if not self._plugin.config["watch_changes"]:
             self._set_watcher_status("off")
             return
         await self._arm()
@@ -132,31 +133,28 @@ class InotifyWatcher:
     async def stop(self):
         await self._disarm()
 
-    async def set_enabled(self, enabled):
-        """Toggle: off removes all watches + reader; on re-arms cleanly."""
-        if enabled and self.ino is None:
-            if not self.available:
-                self._plugin.log_buffer.log(
-                    "watcher unavailable on this system; cannot enable")
-                return
-            await self._arm()
-        elif not enabled and self.ino is not None:
-            await self._disarm()
-            self._set_watcher_status("off")
-
     async def rebuild(self):
         """Re-arm from scratch with the current config's pairs."""
         was_armed = self.ino is not None
         if was_armed:
             await self._disarm()
-        if self.available and self._plugin.config.get("watch_changes", True):
+        if self.available and self._plugin.config["watch_changes"]:
             await self._arm()
         elif was_armed:
             self._set_watcher_status("off")
 
     def _follows_symlinks(self):
         """The Config tab toggle: link targets are watched only when on."""
-        return bool(self._plugin.config.get("follow_symlinks", False))
+        return self._plugin.config["follow_symlinks"]
+
+    def covers(self):
+        """True when the watch tree proves the local side: armed, usable,
+        watch limit not latched, watching on. The sync engine skips a scope
+        on an unchanged etag only while this holds — without complete local
+        coverage it runs every full request unfiltered."""
+        return (self.ino is not None and self.available
+                and not self._limit_hit
+                and self._plugin.config["watch_changes"])
 
     def _add_tree(self, names, top):
         """Watch ``top`` and every real subdirectory under it. Shared
@@ -178,14 +176,19 @@ class InotifyWatcher:
             try:
                 wd = self.ino.add_watch(path, _WATCH_MASK)
             except OSError as exc:
-                self._limit_hit = True
+                if exc.errno == errno.ENOSPC:
+                    self._limit_hit = True
+                    self._plugin.log_buffer.log(
+                        "inotify watch limit reached ({}); {} not watched"
+                        .format(exc, path), host="warning")
+                    return
                 self._plugin.log_buffer.log(
-                    "inotify watch limit reached ({}); {} not watched".format(
-                        exc, path), host="warning")
-                return
+                    "cannot watch {}: {} (skipped)".format(path, exc),
+                    host="warning")
+                continue
             entry = self._wds.get(wd)
             if entry is None:
-                self._wds[wd] = [path, set(names)]
+                self._wds[wd] = (path, set(names))
                 ctx = self._link_ctx_for(path)
                 if ctx:
                     self._link_wds[wd] = ctx

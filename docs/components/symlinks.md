@@ -31,3 +31,10 @@ and are reported as warnings.
 
 `webdav_mkcol` is re-exported here because the test suite patches it at
 this module's name.
+
+The engine only calls `ensure_remote_dirs_sync` when the link's cloud
+folder is not already proven to exist: a full request's gate probe
+(`webdav_etag` success) proves the folder exists and the link run skips
+the ensure phase entirely (MKCOL on an existing folder is a no-op
+anyway). Only probe failures — folder genuinely missing or a transient
+server error — pay for the MKCOL chain.

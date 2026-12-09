@@ -17,10 +17,9 @@ if _PLUGIN_DIR not in sys.path:
     sys.path.insert(0, _PLUGIN_DIR)
 
 import decky
-from backend import webdav
+from backend import network, webdav
 from backend.config import ConfigError, ConfigStore
 from backend.engine import SyncEngine
-from backend.inotify_linux import Inotify
 from backend.logring import LogBuffer
 from backend.scheduler import Scheduler
 from backend.watcher import InotifyWatcher
@@ -56,12 +55,13 @@ class Plugin:
         await self.watcher.start()
         self.scheduler = Scheduler(self)
         await self.scheduler.start()
+        self.route_listener = network.RouteListener(self)
+        await self.route_listener.start()
 
         self._sync_on_boot()
-        self._log_platform_probe()
 
     def _sync_on_boot(self):
-        if not self.config.get("sync_on_boot", True):
+        if not self.config["sync_on_boot"]:
             return
         if not self.config["url"]:
             return
@@ -72,15 +72,11 @@ class Plugin:
             "sync on boot: syncing {} pair(s)".format(len(pairs)), host="info")
         self.engine.request(pairs)
 
-    def _log_platform_probe(self):
-        """One greppable line with the per-target platform facts."""
-        self.log_buffer.log(
-            "platform probe: python={} arch={} libc={}".format(
-                sys.version.split()[0], os.uname().machine,
-                Inotify._libc_soname or "not loaded"), host="info")
-
     async def _unload(self):
         """Reverse construction order: zero tasks, readers and fds left."""
+        route_listener = getattr(self, "route_listener", None)
+        if route_listener is not None:
+            route_listener.stop()
         scheduler = getattr(self, "scheduler", None)
         if scheduler is not None:
             scheduler.stop()
@@ -99,34 +95,22 @@ class Plugin:
         """Watcher -> engine routing point."""
         self.engine.on_fs_change(names)
 
-    def emit_status(self):
-        """Push the current status snapshot as nextdeck/status."""
-        st = self.status
-        payload = {"state": st["state"], "last_sync_at": st["last_sync_at"],
-                   "current_pair": st["current_pair"], "queued": st["queued"],
-                   "watcher": st.get("watcher", "off"),
-                   "gaming": st.get("gaming", False)}
-        loop = getattr(self, "loop", None)
+    def _emit(self, event, payload):
+        """Fire one frontend event from the loop; dropped when unloading."""
+        loop = self.loop
         if loop is not None and not loop.is_closed():
             try:
-                loop.create_task(self._emit_status_event(payload))
+                loop.create_task(decky.emit(event, payload))
             except RuntimeError:
                 pass
 
-    async def _emit_status_event(self, payload):
-        await decky.emit("nextdeck/status", payload)
+    def emit_status(self):
+        """Push the current status snapshot as nextdeck/status."""
+        self._emit("nextdeck/status", dict(self.status))
 
     def notify_synced(self, info):
         """Push a sync-completed notification to the frontend (toast)."""
-        loop = getattr(self, "loop", None)
-        if loop is not None and not loop.is_closed():
-            try:
-                loop.create_task(self._emit_synced_event(info))
-            except RuntimeError:
-                pass
-
-    async def _emit_synced_event(self, info):
-        await decky.emit("nextdeck/synced", info)
+        self._emit("nextdeck/synced", info)
 
 
     async def get_state(self):
@@ -185,6 +169,7 @@ class Plugin:
         new = clean["pairs"][idx]
         if (new["name"] != old["name"]) or (new["local"] != old["local"]):
             await self.watcher.rebuild()
+        self.engine.invalidate_sync_state()
         self.log_buffer.log("pair {!r} updated".format(new["name"]),
                             pair=new["name"], host="info")
 
@@ -195,6 +180,7 @@ class Plugin:
         clean = self.config_store.save(candidate)
         self.config = clean
         await self.watcher.rebuild()
+        self.engine.invalidate_sync_state()
         self.log_buffer.log("pair {!r} removed".format(removed["name"]),
                             pair=removed["name"], host="info")
 
@@ -218,22 +204,24 @@ class Plugin:
             cfg["password"] = self.config["password"]
         clean = self.config_store.save(cfg)
         old_pairs = self._pair_signature(self.config["pairs"])
-        old_watch = self.config.get("watch_changes", True)
-        old_follow = self.config.get("follow_symlinks", False)
+        old_watch = self.config["watch_changes"]
+        old_follow = self.config["follow_symlinks"]
         self.config = clean
 
-        if getattr(self, "engine", None) is not None:
-            self.engine.reprobe()
-            self.engine.forget_ensured_dirs()
-            self.engine.maybe_run()
+        engine = getattr(self, "engine", None)
+        if engine is not None:
+            engine.reprobe()
+            engine.forget_ensured_dirs()
+            engine.invalidate_sync_state()
+            engine.maybe_run()
         scheduler = getattr(self, "scheduler", None)
         if scheduler is not None:
             scheduler.restart()
         watcher = getattr(self, "watcher", None)
         if (watcher is not None
                 and (self._pair_signature(clean["pairs"]) != old_pairs
-                     or clean.get("watch_changes") != old_watch
-                     or clean.get("follow_symlinks", False) != old_follow)):
+                     or clean["watch_changes"] != old_watch
+                     or clean["follow_symlinks"] != old_follow)):
             await watcher.rebuild()
         self.log_buffer.log("config saved", host="info")
         self.emit_status()

@@ -18,6 +18,9 @@ backend to feed it real paths. Behavior is steered by env:
   NEXTDECK_FAKE_EXIT_PATH  fail only when --path equals this value (lets a
                         test fail one symlink run while the main run passes)
   NEXTDECK_FAKE_SLEEP   seconds to sleep first — holds the run open
+  NEXTDECK_FAKE_SLEEP_PATH  --path value NEXTDECK_FAKE_SLEEP applies to
+                        (lets a test hold ONE run open while the others
+                        finish — e.g. prove the tree/link runs overlap)
   NEXTDECK_FAKE_WRITE   "1" -> create a file in cwd (= the pair's local dir)
   NEXTDECK_FAKE_JOURNAL "1" -> append to .sync_testhash.db in cwd on every run
                         (the real client rewrites its journal inside synced
@@ -71,6 +74,11 @@ def main():
             fh.write("journal\n")
 
     sleep = float(os.environ.get("NEXTDECK_FAKE_SLEEP", "0"))
+    sleep_path = os.environ.get("NEXTDECK_FAKE_SLEEP_PATH")
+    if sleep_path is not None:
+        matched = ("--path" in argv
+                   and argv[argv.index("--path") + 1] == sleep_path)
+        sleep = sleep if matched else 0.0
     if sleep > 0:
         time.sleep(sleep)
 

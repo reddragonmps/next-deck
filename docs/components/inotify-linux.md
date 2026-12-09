@@ -21,5 +21,5 @@ layout is a fixed kernel ABI on every arch, so a small `struct.Struct`
 - `read()` — all queued events without blocking: loops `os.read` on the fd
   until `BlockingIOError`, unpacking each event header + NUL-padded name
   into `(wd, mask, name)` tuples. The watcher's loop reader calls this.
-- `_libc_soname` records which soname loaded libc — surfaced by the
-  platform-probe log line at plugin load.
+- `_libc_soname` records which soname loaded libc — asserted by the dev
+  smoke test (`dev/smoke_inotify.py`).

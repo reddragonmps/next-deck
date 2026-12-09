@@ -12,7 +12,7 @@ committed after validation passes.
 | `user` | str | non-empty |
 | `password` | str | may be empty (kept from the saved config by `save_config`) |
 | `url` | str | `http(s)://host`, no trailing `/`, **no `/remote/...` endpoint** — `nextcloudcmd` appends the WebDAV endpoint itself and would double-append |
-| `sync_interval_value` / `sync_interval_unit` | int + `"s"\|"m"\|"h"` | whole number, ≥ 1 second total |
+| `sync_interval_value` / `sync_interval_unit` | int + `"s"\|"m"\|"h"` | whole number; 0 disables periodic sync, otherwise ≥ 30 s total |
 | `watch_changes` | bool | default true |
 | `follow_symlinks` | bool | default false — directory symlinks get their own sync runs against the matching cloud subfolder (symlinks.md) |
 | `sync_on_boot` | bool | default true — request one sync of every complete pair when the plugin loads |

@@ -11,16 +11,20 @@ pause toggle, on by default).
 Two halves, one plugin:
 
 - **Frontend** (`src/`, TypeScript/React): the UI in the Steam client's
-  Quick Access Menu. Built by rollup into `dist/index.js`. The decky loader
-  mounts it; `alwaysRender` keeps it mounted while hidden so drafts and the
-  status listener survive tab switches.
+  Quick Access Menu. Built by rollup into `dist/index.js`. The loader
+  renders a plugin's content only while it is the active plugin —
+  `alwaysRender` keeps the active plugin's content mounted while the QAM
+  popup is hidden, not across plugin switches. Background listeners
+  (game-session tracking, sync toasts) therefore live at plugin scope:
+  started in the `definePlugin` callback, stopped in `onDismount`.
 - **Backend** (`main.py` + `backend/`, Python 3): the sync machinery. On
   ArmadaOS the loader (Decky Loader v3.3.1 via homebrew's PluginLoader)
   spawns each plugin's `main.py` as its own OS process (forkserver child,
   titled `Next Deck (<plugin path>)`). The process is the plugin's backend:
   an asyncio event loop with the engine worker, watcher reader, scheduler
-  timer and RPC handlers. Nothing else persistent is spawned — `nextcloudcmd`
-  runs only during a sync and is killed when it ends or the plugin unloads.
+  timer, netlink route reader and RPC handlers. Nothing else persistent is
+  spawned — `nextcloudcmd` runs only during a sync and is killed when it
+  ends or the plugin unloads.
 
 The two halves talk over decky's RPC (`callable` in `src/backend.ts`) and
 events (`nextdeck/status`, `nextdeck/logs_updated`).
@@ -61,10 +65,19 @@ events (`nextdeck/status`, `nextdeck/logs_updated`).
    scopes are deferred: logged, kept pending, and run later — by the next
    request (watcher event, periodic tick, Sync Now) or by the game-exit
    push, which runs the catch-up at once.
-4. The worker runs scopes one at a time in config order. A pair scope runs
-   `nextcloudcmd` once for the whole tree, then — on a full request — once
-   per directory symlink (the client ignores symlinks; see symlinks.md).
-   A link scope runs only that link's target.
+4. The worker runs scopes in config order. A full pair scope
+   gates first on etag probes — the cloud root's etag (propagated upward by
+   Nextcloud from everything under the pair) plus, only when the root moved,
+   each symlink's cloud-folder etag — against baselines from the last sync
+   and the watcher's dirty marks; scopes unchanged on both sides are
+   skipped. What survives runs: `nextcloudcmd` once for the whole tree
+   and the decided directory symlinks (the client ignores symlinks; see
+   symlinks.md), all at once — the tree no longer gates the links — the
+   server queues what it cannot process
+   concurrently. A watcher-driven pair scope
+   is change-triggered and ungated; a link scope runs only that link's
+   target. Several dirty links of one pair in the same watcher batch fan
+   out concurrently (a link group); a lone link scope runs alone.
 5. Each run is one `nextcloudcmd` subprocess from a single call site, with
    credentials in the environment, output pumped into the log ring, a 6 h
    timeout, and process-group kill escalation (SIGTERM → 10 s → SIGKILL).
@@ -79,11 +92,14 @@ The watcher routes inotify events to scopes: changes in a pair's real tree →
 the pair name; changes inside a directory symlink's target → that link's
 tuple. The engine must not re-sync what a sync itself wrote:
 
-- Scopes matching the run in flight are **echoes**, not external changes.
-- After each run the worker drains the inotify queue while the run's scope
-  still routes events to the echo set.
+- Scopes matching the run in flight are **echoes**, not external changes —
+  for a concurrent link group, every scope of the group (`_echo_group`).
+- After each run (or each link group) the worker drains the inotify queue
+  while the run's scopes still route events to the echo set.
 - Echoes get exactly **one** re-check after the batch; during that re-check
   their own echoes are ignored (`echo_guard`), so the loop can never spin.
+  An echoed pair scope re-checks tree-only — its links already ran, and
+  link-target changes come back as their own link-scope echoes.
 
 Non-echo changes land in `dirty` and settle through one shared 5 s debounce
 timer before being requested.
@@ -102,8 +118,7 @@ as one catch-up on resume (scheduler.md).
 First-boot log lines (host log / Show Logs dialog), in order:
 `plugin loaded (uid=... user=...)` → `using nextcloudcmd argv: ...` →
 `inotify limits: ...` → `periodic sync: interval set to ...` →
-`sync on boot: ...` (when enabled) →
-`platform probe: python=... arch=... libc=...`.
+`sync on boot: ...` (when enabled).
 
 ## Config
 

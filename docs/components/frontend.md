@@ -2,11 +2,16 @@
 
 ## Entry — `src/index.tsx`
 
-`definePlugin` returns `{name, content: <Content />, icon, alwaysRender}`.
-The loader calls it once at import time — outside any React render — so the
-callback stays hook-free; all state lives in `Content`, which the loader
-mounts/unmounts itself. `alwaysRender` keeps it mounted while hidden, so
-drafts and the status listener survive tab switches.
+`definePlugin` returns `{name, content: <Content />, icon, alwaysRender,
+onDismount}`. The loader calls it once at import time — outside any React
+render — so the callback stays hook-free; all state lives in `Content`,
+which the loader mounts/unmounts itself. The loader renders a plugin's
+content only while it is the active plugin (`alwaysRender` keeps the
+active plugin's content mounted while the QAM popup is hidden, not across
+plugin switches), so the background listeners — game-session tracking
+(`lib/gameSessions.ts`) and the sync toast (`lib/notifications.ts`) — are
+started in the `definePlugin` callback and stopped in `onDismount`, not in
+`Content`.
 
 ## Content — `src/Content.tsx`
 
@@ -17,10 +22,6 @@ Owns the plugin's state machine:
   is event-driven.
 - **Status listener**: `addEventListener("nextdeck/status")` merges status
   snapshots into state. Registered once, removed on unmount.
-- **Synced listener**: `addEventListener("nextdeck/synced")` toasts every
-  completed sync scope through `toastSynced` (`lib/ui.ts`) — pair or link
-  path, success or failure — so a sync that happens while the QAM is closed
-  still raises a notification when the UI is visible.
 - **Drafts**: the Config tab's field drafts initialise once from the loaded
   config and live in `Content`, surviving tab switches.
 - **Panels**: `TabNavigation` with Sync / Folders / Server / Config; each
@@ -95,8 +96,9 @@ combining the numeric interval box (compact fixed width) with the unit
 dropdown (s/m/h codes, language-neutral), then sync-on-boot /
 watch-changes / follow-symlinks / pause-sync-on-game `ToggleRow`s with
 standard separators. Drafts come from `draftsFromConfig`; save
-validates the interval client-side (whole number ≥ 1) then calls
-`saveConfig`, toasts `config.saved`.
+validates the interval client-side (whole number ≥ 0 — 0 disables
+periodic sync; the ≥ 30 s minimum is enforced by the backend, whose error
+message toasts) then calls `saveConfig`, toasts `config.saved`.
 
 ## RPC wrappers — `src/backend.ts`
 
@@ -114,10 +116,11 @@ root does not re-export the notification types, so the module declares
 its own minimal shapes) and counts running sessions per
 `unAppID:nInstanceID` — a counter, not a set, because non-Steam
 shortcuts report id `0`. On every running/not-running change it pushes
-the boolean via `setGameRunning`. Content mounts it with the other
-listeners; a missing `SteamClient` global makes it a no-op — the feature
-is simply inactive, there is no fallback signal. The push is the whole
-game gate: the game-exit push resumes deferred scopes at once.
+the boolean via `setGameRunning`. The plugin entry starts it at import
+time (plugin scope, not `Content`) and `onDismount` unregisters it; a
+missing `SteamClient` global makes it a no-op — the feature is simply
+inactive, there is no fallback signal. The push is the whole game gate:
+the game-exit push resumes deferred scopes at once.
 
 ## i18n — `src/i18n.ts`, `src/locales/en.ts`, `src/locales/es.ts`
 

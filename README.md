@@ -17,7 +17,9 @@ a Nextcloud server using `nextcloudcmd`.
   Every sync that happens raises a notification.
 - Directory symlinks inside a pair are interpreted when **Follow symlinks**
   is enabled (off by default): each link's real target gets its own sync
-  run against the matching cloud subfolder.
+  run against the matching cloud subfolder. Only symlinks that changed —
+  locally or on the server — are synced: cheap etag probes skip the
+  unchanged ones, and changed ones run in parallel.
 - Runs unprivileged as the logged-in user; the only external program it ever
   starts is `nextcloudcmd` itself.
 
@@ -99,9 +101,10 @@ LB/RB.
 
 ### Settings tab
 
-**Sync every** interval, plus toggles for **Sync on boot**, **Sync on
-directory change**, **Follow symlinks** (off by default) and **Pause sync
-during gameplay** (on by default). Press **Save**.
+**Sync every** interval — 0 disables periodic sync; otherwise the minimum
+is 30 seconds — plus toggles for **Sync on boot**, **Sync on directory
+change**, **Follow symlinks** (off by default) and **Pause sync during
+gameplay** (on by default). Press **Save**.
 
 ### Sync tab
 
@@ -109,13 +112,6 @@ during gameplay** (on by default). Press **Save**.
 the tab shows the last-sync timestamp plus per-pair progress while syncing.
 Every sync raises a toast notification; a failed sync leaves a persistent
 error note until the next run.
-
-## AI disclaimer
-
-This repository was developed with the assistance of AI coding agents: code,
-tests, documentation and commit messages are AI-drafted under human
-direction, review and responsibility. AI-generated content can contain
-mistakes — verify behavior on your device before relying on it.
 
 ## License
 

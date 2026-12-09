@@ -99,6 +99,96 @@ def webdav_mkcol(base_url, user, password, dav_path):
     return True, None
 
 
+def webdav_etag(base_url, user, password, dav_path):
+    """Depth-0 PROPFIND for one collection's etag; (etag, error).
+
+    Nextcloud propagates folder etags upward: a folder's etag changes
+    whenever anything under it changes, so an unchanged etag proves
+    "nothing changed under here" without listing anything. 404 (the
+    collection does not exist yet) -> (None, None); any other failure ->
+    (None, message), so callers can fail safe and run the sync anyway.
+    """
+    req = Request(_dav_url(base_url, user, dav_path), method="PROPFIND",
+                  data=_ETAG_PROPFIND_BODY, headers={
+                      "Authorization": _auth_header(user, password),
+                      "Depth": "0",
+                      "Content-Type": "text/xml",
+                  })
+    try:
+        with urlopen(req, timeout=WEBDAV_TIMEOUT_S,
+                     context=ca_context()) as resp:
+            body = resp.read()
+    except HTTPError as exc:
+        if exc.code == 404:
+            return None, None
+        return None, "HTTP {} reading etag of '{}'".format(exc.code, dav_path)
+    except (URLError, OSError) as exc:
+        return None, "{} reading etag of '{}'".format(exc, dav_path)
+    return _parse_etag(body, dav_path)
+
+
+_ETAG_PROPFIND_BODY = (
+    b'<?xml version="1.0"?>'
+    b'<d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>'
+)
+
+
+def _iter_tags(text):
+    """Yield (name, closing, self_closing, body_start) for every tag.
+
+    ``body_start`` is the offset right after the tag's ">"; an element's
+    text runs from there to the next "<" (or the end). Namespace prefixes
+    are stripped (any prefix, or none); comments and declarations are
+    skipped. ``closing`` and ``self_closing`` are mutually exclusive.
+    """
+    pos = 0
+    n = len(text)
+    while pos < n:
+        lt = text.find("<", pos)
+        if lt < 0:
+            return
+        if text.startswith("<?", lt) or text.startswith("<!", lt):
+            end = text.find(">", lt)
+            if end < 0:
+                return
+            pos = end + 1
+            continue
+        gt = text.find(">", lt)
+        if gt < 0:
+            return
+        raw = text[lt + 1:gt]
+        self_closing = raw.endswith("/")
+        closing = raw.startswith("/")
+        if self_closing:
+            raw = raw[:-1]
+        if closing:
+            raw = raw[1:]
+        name = raw.split(":", 1)[1] if ":" in raw else raw
+        name = name.strip()
+        pos = gt + 1
+        yield name, closing, self_closing, pos
+
+
+def _parse_etag(body, dav_path):
+    """The etag of a depth-0 PROPFIND response, by string scan.
+
+    Same no-XML-package philosophy as _parse_propfind: the first
+    getetag element (any namespace prefix) wins; its raw text is kept
+    (quotes and escapes included) because only exact comparison matters.
+    Returns (etag, error).
+    """
+    text = body.decode("utf-8", "replace")
+    for name, closing, _self_closing, body_start in _iter_tags(text):
+        if name == "getetag" and not closing:
+            nxt = text.find("<", body_start)
+            etag = text[body_start:nxt].strip() if nxt >= 0 else ""
+            if etag:
+                return etag, None
+            return None, "empty etag in PROPFIND response for '{}'".format(
+                dav_path)
+    return None, "no etag in PROPFIND response for '{}'".format(dav_path)
+
+
 def browse_sync(cfg, path):
     """PROPFIND depth 1 of a cloud folder; (display_path, [dir names]).
 
@@ -164,46 +254,16 @@ def _parse_propfind(body, user, dav_path):
     names = []
     href = None
     is_dir = False
-    pos = 0
-    n = len(text)
-    while pos < n:
-        lt = text.find("<", pos)
-        if lt < 0:
-            break
-        if text.startswith("<?", lt) or text.startswith("<!", lt):
-            end = text.find(">", lt)
-            if end < 0:
-                break
-            pos = end + 1
-            continue
-        gt = text.find(">", lt)
-        if gt < 0:
-            break
-        raw = text[lt + 1:gt]
-        closing = raw.startswith("/")
-        self_closing = raw.endswith("/")
-        if self_closing:
-            raw = raw[:-1]
-        if closing:
-            raw = raw[1:]
-        name = raw.split(":", 1)[1] if ":" in raw else raw
-        name = name.strip()
-        pos = gt + 1
+    for name, closing, self_closing, body_start in _iter_tags(text):
         if name == "response":
-            if closing:
-                if href is not None and is_dir:
-                    entry = _entry_name(href, marker, requested)
-                    if entry:
-                        names.append(entry)
-                href, is_dir = None, False
-            else:
-                href, is_dir = None, False
+            if closing and href is not None and is_dir:
+                entry = _entry_name(href, marker, requested)
+                if entry:
+                    names.append(entry)
+            href, is_dir = None, False
         elif name == "href" and not closing and not self_closing and href is None:
-            nxt = text.find("<", pos)
-            href = text[pos:nxt] if nxt >= 0 else text[pos:]
-            if nxt < 0:
-                break
-            pos = nxt
+            nxt = text.find("<", body_start)
+            href = text[body_start:nxt] if nxt >= 0 else text[body_start:]
         elif name == "collection":
             is_dir = True
     names.sort(key=str.lower)

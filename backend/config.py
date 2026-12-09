@@ -13,6 +13,7 @@ class ConfigError(ValueError):
 
 
 INTERVAL_UNITS = {"s": 1, "m": 60, "h": 3600}
+MIN_INTERVAL_S = 30
 
 
 def _default_config():
@@ -71,30 +72,23 @@ def validate_config(cfg):
     value = int(value)
     if unit not in INTERVAL_UNITS:
         raise ConfigError('Sync interval unit must be "s", "m" or "h"')
-    if value * INTERVAL_UNITS[unit] < 1:
-        raise ConfigError("Sync interval must be at least 1 second")
+    seconds = value * INTERVAL_UNITS[unit]
+    if seconds != 0 and seconds < MIN_INTERVAL_S:
+        raise ConfigError(
+            "Sync interval must be at least {} seconds (0 disables it)"
+            .format(MIN_INTERVAL_S))
     out["sync_interval_value"] = value
     out["sync_interval_unit"] = unit
 
-    watch_changes = cfg.get("watch_changes", True)
-    if not isinstance(watch_changes, bool):
-        raise ConfigError('"Sync on directory change" must be a boolean')
-    out["watch_changes"] = watch_changes
-
-    follow_symlinks = cfg.get("follow_symlinks", False)
-    if not isinstance(follow_symlinks, bool):
-        raise ConfigError('"Follow symlinks" must be a boolean')
-    out["follow_symlinks"] = follow_symlinks
-
-    sync_on_boot = cfg.get("sync_on_boot", True)
-    if not isinstance(sync_on_boot, bool):
-        raise ConfigError('"Sync on boot" must be a boolean')
-    out["sync_on_boot"] = sync_on_boot
-
-    pause_sync_on_game = cfg.get("pause_sync_on_game", True)
-    if not isinstance(pause_sync_on_game, bool):
-        raise ConfigError('"Pause sync during gameplay" must be a boolean')
-    out["pause_sync_on_game"] = pause_sync_on_game
+    for key, default, label in (
+            ("watch_changes", True, "Sync on directory change"),
+            ("follow_symlinks", False, "Follow symlinks"),
+            ("sync_on_boot", True, "Sync on boot"),
+            ("pause_sync_on_game", True, "Pause sync during gameplay")):
+        value = cfg.get(key, default)
+        if not isinstance(value, bool):
+            raise ConfigError('"{0}" must be a boolean'.format(label))
+        out[key] = value
 
     pairs_in = cfg.get("pairs", [])
     if not isinstance(pairs_in, list):

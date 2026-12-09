@@ -28,4 +28,4 @@ the window resets to the whole ring.
 
 The LogsModal holds a sequence watermark (`endRef`), pulls the full ring on
 open, pulls only what is new on each ping, and caps its own list at the
-ring size so a long session stays bounded. See modals.md.
+ring size so a long session stays bounded. See armada-control.md.

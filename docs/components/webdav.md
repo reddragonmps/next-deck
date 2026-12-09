@@ -40,3 +40,21 @@ display path.
 
 One collection create; `(ok, error)`. 2xx means created, 405 means it
 already exists — both are success for the ensure-folder step.
+
+## Etag probe (`webdav_etag`)
+
+Depth-0 PROPFIND of one collection, requesting only `d:getetag`; returns
+`(etag, error)`. Nextcloud propagates folder etags upward — a folder's
+etag changes whenever anything under it changes, at any depth — so an
+unchanged etag proves "nothing changed under here" for the whole subtree
+without listing anything. The sync engine uses this to gate symlink runs
+(see sync-engine.md); the contract was verified live against Nextcloud
+35 (`dev/live_gate_test.py`).
+
+404 (the collection does not exist yet) returns `(None, None)`; any
+other HTTP or transport failure returns `(None, message)`, so callers
+fail safe and run the sync anyway. The response is read with the same
+no-XML string scan as browse (`_parse_etag`): the first getetag element
+(any namespace prefix) wins, and its raw text is kept — the server
+escapes the quotes (`&quot;`) — because only exact comparison matters.
+Runs in the loop's default executor: urllib blocks, the loop must not.

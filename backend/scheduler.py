@@ -46,7 +46,8 @@ class _BootTimerfd:
         return ret
 
     def arm(self, seconds):
-        """Re-arm as a repeating timer: first expiry and period in seconds."""
+        """Arm as a repeating timer: first expiry and period in seconds.
+        Zero disarms the timer (both fields zero)."""
         spec = _Itimerspec()
         whole = int(seconds)
         frac = int(round((seconds - whole) * 1e9))
@@ -93,14 +94,19 @@ class Scheduler:
         self._tick()
 
     def restart(self):
-        """Re-arm with the config's interval."""
+        """Re-arm with the config's interval; 0 disables periodic sync."""
         value = self._plugin.config["sync_interval_value"]
         unit = self._plugin.config["sync_interval_unit"]
-        self._plugin.log_buffer.log(
-            "periodic sync: interval set to {} {}".format(value, unit),
-            host="info")
+        seconds = self._interval()
+        if seconds > 0:
+            self._plugin.log_buffer.log(
+                "periodic sync: interval set to {} {}".format(value, unit),
+                host="info")
+        else:
+            self._plugin.log_buffer.log("periodic sync: disabled",
+                                        host="info")
         self._timerfd.drain()
-        self._timerfd.arm(self._interval())
+        self._timerfd.arm(seconds)
 
     def _interval(self):
         value = self._plugin.config["sync_interval_value"]

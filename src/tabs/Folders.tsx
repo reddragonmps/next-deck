@@ -1,5 +1,5 @@
 import { Fragment, useRef, useState } from "react";
-import type { CSSProperties } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { PanelSection, TextField } from "@decky/ui";
 import { FileSelectionType, openFilePicker } from "@decky/api";
 import { addPair, removePair, updatePair } from "../backend";
@@ -54,6 +54,27 @@ function displayLocal(path: string, homeDir: string): string {
     if (path.startsWith(prefix + "/")) return "~" + path.slice(prefix.length);
   }
   return path;
+}
+
+function PathRow({ text, icon, label, onAction }: {
+  text: string;
+  icon: ReactNode;
+  label: string;
+  onAction: () => void;
+}) {
+  return (
+    <ControlRow>
+      <div style={rowStyle}>
+        <div style={pairPathStyle}>{text}</div>
+        <CompactButton
+          onClick={onAction}
+          aria-label={label}
+          onOKActionDescription={label}
+          style={iconButtonStyle}
+        >{icon}</CompactButton>
+      </div>
+    </ControlRow>
+  );
 }
 
 function PairRow({ idx, pair, homeDir, onChanged }: { idx: number; pair: Pair; homeDir: string; onChanged: () => void }) {
@@ -112,28 +133,10 @@ function PairRow({ idx, pair, homeDir, onChanged }: { idx: number; pair: Pair; h
           >{uiIcons.Trash}</CompactButton>
         </div>
       </ControlRow>
-      <ControlRow>
-        <div style={rowStyle}>
-          <div style={pairPathStyle}>{displayLocal(pair.local, homeDir)}</div>
-          <CompactButton
-            onClick={pickLocal}
-            aria-label={t("folders.pickFolder")}
-            onOKActionDescription={t("folders.pickFolder")}
-            style={iconButtonStyle}
-          >{uiIcons.FolderOpen}</CompactButton>
-        </div>
-      </ControlRow>
-      <ControlRow>
-        <div style={rowStyle}>
-          <div style={pairPathStyle}>{pair.remote_path}</div>
-          <CompactButton
-            onClick={browseCloud}
-            aria-label={t("folders.browseCloud")}
-            onOKActionDescription={t("folders.browseCloud")}
-            style={iconButtonStyle}
-          >{uiIcons.Cloud}</CompactButton>
-        </div>
-      </ControlRow>
+      <PathRow text={displayLocal(pair.local, homeDir)} icon={uiIcons.FolderOpen}
+               label={t("folders.pickFolder")} onAction={pickLocal} />
+      <PathRow text={pair.remote_path} icon={uiIcons.Cloud}
+               label={t("folders.browseCloud")} onAction={browseCloud} />
     </>
   );
 }

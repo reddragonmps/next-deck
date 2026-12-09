@@ -6,8 +6,12 @@ export function errMsg(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function toastError(body: string) {
+export function toast(body: string) {
   toaster.toast({ title: "Next Deck", body });
+}
+
+export function toastError(body: string) {
+  toast(body);
 }
 
 export function toastSynced(info: SyncedPayload) {
@@ -18,7 +22,7 @@ export function toastSynced(info: SyncedPayload) {
     : info.ok
       ? t("notify.synced", { pair: info.pair })
       : t("notify.failed", { pair: info.pair });
-  toaster.toast({ title: "Next Deck", body });
+  toast(body);
 }
 
 export function formatLastSync(iso: string | null): string {

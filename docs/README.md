@@ -9,20 +9,17 @@ for the runtime model and data flow, then read the component docs for detail.
 | --- | --- | --- |
 | [plugin-entry.md](components/plugin-entry.md) | `main.py` | Plugin lifecycle, RPC surface, component wiring |
 | [config.md](components/config.md) | `backend/config.py` | Validation + atomic persistence of config.json |
-| [sync-engine.md](components/sync-engine.md) | `backend/engine.py` | Serial nextcloudcmd runner, scopes, echo model |
+| [sync-engine.md](components/sync-engine.md) | `backend/engine.py` | nextcloudcmd runner, scopes, etag gate, echo model |
 | [watcher.md](components/watcher.md) | `backend/watcher.py` | Recursive inotify watch tree, event-to-scope routing |
 | [inotify-linux.md](components/inotify-linux.md) | `backend/inotify_linux.py` | inotify(7) binding via ctypes |
 | [scheduler.md](components/scheduler.md) | `backend/scheduler.py` | Periodic sync as a single CLOCK_BOOTTIME timerfd |
 | [network.md](components/network.md) | `backend/network.py` | Network-availability gate (default-route check) |
 | [nextcloudcmd.md](components/nextcloudcmd.md) | `backend/nextcloudcmd.py` | Binary resolution + run constants |
 | [symlinks.md](components/symlinks.md) | `backend/symlinks.py` | Directory-symlink sync runs + MKCOL ensure |
-| [webdav.md](components/webdav.md) | `backend/webdav.py` | WebDAV browse/MKCOL client (stdlib only) |
+| [webdav.md](components/webdav.md) | `backend/webdav.py` | WebDAV browse/MKCOL/etag client (stdlib only) |
 | [log-ring.md](components/log-ring.md) | `backend/logring.py` | Memory log ring with pull-based delivery |
 | [frontend.md](components/frontend.md) | `src/index.tsx`, `src/Content.tsx`, `src/tabs/`, `src/backend.ts`, `src/i18n.ts` | Plugin UI: tabs, RPC wrappers, state |
-| [tab-navigation.md](components/tab-navigation.md) | `src/armada-control/components/TabNavigation*`, `src/armada-control/hooks/`, bumper hints | Tab carousel, motion, sticky header, panel sizing (dependency) |
-| [modals.md](components/modals.md) | `src/armada-control/components/ArmadaModalRoot.tsx`, `modalFocusView.tsx`, `src/components/LogsModal.tsx`, `FolderPickerModal.tsx`, `src/armada-control/lib/modal*` | Modal framework (dependency), focus return, logs + cloud pickers |
-| [layout-scroll.md](components/layout-scroll.md) | `src/armada-control/lib/scrollRegion.ts`, `src/armada-control/hooks/useStickyHeader.ts`, `usePanelHeight.ts` | Scroll reveal, sticky-header CSS vars, panel height (dependency) |
-| [styles-theme.md](components/styles-theme.md) | `src/armada-control/theme.ts`, `src/armada-control/styles.ts`, `src/icons.tsx` | Design tokens (dependency), inline style composition, icon set |
+| [armada-control.md](components/armada-control.md) | `src/armada-control/**` (dependency), `src/components/LogsModal.tsx`, `FolderPickerModal.tsx`, `src/icons.tsx` | Dependency orientation: tab carousel, modal framework, scroll/layout, theme; next-deck's dialogs and icons |
 
 ## Conventions
 
@@ -63,7 +60,19 @@ pnpm run build                # frontend -> dist/index.js
 python3 dev/test_backend.py   # backend integration suite (fake nextcloudcmd)
 python3 dev/run_plugin.py     # load main.py like decky-loader, hold 5 s, unload
 python3 dev/smoke_inotify.py  # inline-ctypes inotify smoke test (Linux)
+python3 dev/live_gate_test.py /path/to/plugin-config.json
+    # live-server validation of the etag gate: real WebDAV probes + the real
+    # engine with the fake binary; sandboxes everything under /test on the
+    # server and deletes it again. Needs a config JSON (user/password/url).
+python3 dev/live_strain_test.py /path/to/plugin-config.json
+    # live-server strain: 16 symlink targets through the real client and
+    # server, server-side hash verification, wall-clock per phase. Same
+    # sandbox-under-/test + cleanup contract, same config JSON.
 ```
+
+The harnesses share their infrastructure — the fresh main.py loader, the
+transcript helpers, the wait loop, the live-server WebDAV wrapper and the
+live plugin launch — in `dev/harness.py`.
 
 Release zip: stage `dist/index.js`, `package.json`, `plugin.json`, `main.py`,
 `backend/*.py`, `README.md`, `LICENSE` under one top-level `next-deck/`

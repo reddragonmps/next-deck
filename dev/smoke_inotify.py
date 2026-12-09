@@ -10,8 +10,8 @@ Run:  python3 dev/smoke_inotify.py
 """
 import asyncio
 import fcntl
-import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,7 +19,6 @@ import threading
 import time
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_ROOT = os.path.dirname(_HERE)
 
 # The decky stub resolves its env at import time; point the settings dir at a
 # scratch area so importing main.py touches nothing real.
@@ -27,6 +26,8 @@ _SCRATCH = tempfile.mkdtemp(prefix="nextdeck-smoke-")
 os.environ.setdefault("DECKY_PLUGIN_SETTINGS_DIR",
                       os.path.join(_SCRATCH, "settings"))
 sys.path.insert(0, _HERE)
+
+from harness import load_main
 
 IN_CREATE = 0x00000100
 IN_DELETE = 0x00000200
@@ -53,19 +54,13 @@ def child_pids():
     return kids
 
 
-def load_main():
-    path = os.path.join(_ROOT, "main.py")
-    spec = importlib.util.spec_from_file_location("nextdeck_main", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def main():
     # 1. import + construction must spawn ZERO subprocesses.
     before = child_pids()
-    main_mod = load_main()
-    Inotify = main_mod.Inotify
+    load_main()   # the whole backend import chain; must spawn nothing
+    # main.py no longer re-exports Inotify; import it from its own module
+    # (already loaded by main's chain, so this adds no import cost).
+    from backend.inotify_linux import Inotify
     ino = Inotify()
     after = child_pids()
     assert after == before, "import/construct spawned processes: {}".format(after - before)
@@ -140,4 +135,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        shutil.rmtree(_SCRATCH, ignore_errors=True)

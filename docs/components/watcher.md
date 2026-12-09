@@ -32,6 +32,14 @@ on), because that is where the saves actually live.
   link's context; `_scopes_for` routes their events to the link tuple (plus
   any pair owners not covered by the context).
 
+## Coverage predicate (`covers()`)
+
+`covers()` is true while the watch tree proves the local side: armed,
+usable, watch limit not latched and `watch_changes` on. The sync engine
+skips a scope on an unchanged etag only while this holds — without
+complete local coverage every full request runs unfiltered (see
+sync-engine.md's etag gate).
+
 ## Client state files
 
 The Nextcloud desktop client keeps state files INSIDE each synced folder
@@ -45,9 +53,12 @@ forever, so their events are dropped (`_is_client_state_file`).
 - `/proc/sys/fs/inotify` limits are read at start and logged; unreadable
   (non-Linux/restricted) or `inotify_init1` failure → watcher marked
   unavailable, status `"unavailable"`, manual and periodic sync still work.
-- `ENOSPC` from `add_watch` or reaching `max_user_watches` stops the walk
-  with one summary warning: changes under unwatched dirs wait for the next
-  periodic or manual sync.
+- `ENOSPC` from `add_watch` or reaching `max_user_watches` latches the
+  limit and stops the walk with one summary warning: changes under
+  unwatched dirs wait for the next periodic or manual sync. Any other
+  `add_watch` error (e.g. a transient `ENOENT` when a directory is deleted
+  mid-walk) skips that directory and the walk continues — the limit latch
+  is `ENOSPC`-only, so one bad path never disables new-directory watching.
 - `IN_Q_OVERFLOW` (events lost) → debounced resync of all pairs (tree-only
   pair scopes) — the backstop for bursty activity.
 - One bad event never kills the reader: `drain()` catches per-event
@@ -57,8 +68,6 @@ forever, so their events are dropped (`_is_client_state_file`).
 
 - `start()` reads limits, honours `watch_changes`, then `_arm()` (create
   fd, register the loop reader, build the tree).
-- `set_enabled(enabled)` toggles: off removes all watches + reader; on
-  re-arms cleanly.
 - `rebuild()` re-arms from scratch after config changes (called from pair
   CRUD and `save_config`).
 - `drain()` handles everything queued right now and returns the touched

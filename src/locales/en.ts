@@ -1,13 +1,10 @@
 export const en = {
-  "common.loading": "Loading",
   "common.loadingSettings": "Loading settings",
   "common.loadError": "Could not load settings",
   "common.retry": "Retry",
   "common.cancel": "Cancel",
   "common.close": "Close",
   "common.never": "never",
-
-  "navigation.tabs": "Tabs",
 
   "tab.sync": "Sync",
   "tab.folders": "Folders",
@@ -51,7 +48,7 @@ export const en = {
   "config.pauseOnGame": "Pause sync during gameplay",
   "config.save": "Save",
   "config.saved": "Configuration saved",
-  "config.intervalInvalid": "Sync interval must be a whole number of at least 1",
+  "config.intervalInvalid": "Sync interval must be a whole number of 0 or more (0 disables periodic sync)",
 
   "logs.title": "Logs",
   "logs.empty": "(no log lines yet)",

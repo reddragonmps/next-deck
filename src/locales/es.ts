@@ -1,13 +1,10 @@
 export const es = {
-  "common.loading": "Cargando",
   "common.loadingSettings": "Cargando ajustes",
   "common.loadError": "No se pudieron cargar los ajustes",
   "common.retry": "Reintentar",
   "common.cancel": "Cancelar",
   "common.close": "Cerrar",
   "common.never": "nunca",
-
-  "navigation.tabs": "Pestañas",
 
   "tab.sync": "Sincronizar",
   "tab.folders": "Carpetas",
@@ -51,7 +48,7 @@ export const es = {
   "config.pauseOnGame": "Pausar sincronización durante el juego",
   "config.save": "Guardar",
   "config.saved": "Configuración guardada",
-  "config.intervalInvalid": "El intervalo de sincronización debe ser un número entero de al menos 1",
+  "config.intervalInvalid": "El intervalo de sincronización debe ser un número entero 0 o mayor (0 desactiva la sincronización periódica)",
 
   "logs.title": "Registros",
   "logs.empty": "(aún no hay registros)",

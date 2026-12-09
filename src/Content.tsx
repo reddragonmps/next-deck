@@ -1,17 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ReactNode } from "react";
 import { PanelSection } from "@decky/ui";
 import { addEventListener, removeEventListener } from "@decky/api";
 import { getState } from "./backend";
 import { t } from "./i18n";
-import { errMsg, toastSynced } from "./lib/ui";
-import type { StatePayload, Status, SyncedPayload } from "./types";
+import { errMsg } from "./lib/ui";
+import type { StatePayload, Status } from "./types";
 import { ArmadaStyles } from "./armada-control/components/ArmadaStyles";
 import { TabNavigation } from "./armada-control/components/TabNavigation";
 import { tabIcons } from "./icons";
 import { LoadingState } from "./armada-control/components/LoadingState";
 import { ButtonRow, SupportingText } from "./armada-control/components/widgets";
-import { startGameTracking } from "./lib/gameSessions";
 import { ConfigTab, ServerTab, ConfigDrafts, draftsFromConfig } from "./tabs/Config";
 import { FoldersTab } from "./tabs/Folders";
 import { SyncTab } from "./tabs/Sync";
@@ -43,16 +41,10 @@ export function Content() {
     const statusListener = addEventListener<[status: Status]>("nextdeck/status", (status) => {
       setState((prev) => (prev ? { ...prev, status } : prev));
     });
-    const syncedListener = addEventListener<[info: SyncedPayload]>("nextdeck/synced", (info) => {
-      toastSynced(info);
-    });
-    const stopGameTracking = startGameTracking();
     return () => {
       mounted.current = false;
       loadRequest.current++;
       removeEventListener("nextdeck/status", statusListener);
-      removeEventListener("nextdeck/synced", syncedListener);
-      if (stopGameTracking) stopGameTracking();
     };
   }, [load]);
 
@@ -74,27 +66,34 @@ export function Content() {
     </PanelSection>
   ) : <LoadingState label={t("common.loadingSettings")} />;
 
-  const panels: Record<string, ReactNode> = state ? {
-    Sync: <SyncTab status={state.status} />,
-    Folders: <FoldersTab config={state.config} homeDir={state.home_dir} onChanged={() => { void load(); }} />,
-    Server: drafts
-      ? <ServerTab drafts={drafts} setDrafts={setDraft} config={state.config} onSaved={() => { void load(); }} />
-      : <LoadingState compact />,
-    Config: drafts
-      ? <ConfigTab drafts={drafts} setDrafts={setDraft} config={state.config} onSaved={() => { void load(); }} />
-      : <LoadingState compact />,
-  } : {};
-
+  const onSaved = () => { void load(); };
   return <>
     <ArmadaStyles />
     <TabNavigation
       activeTab={tab}
       onShowTab={setTab}
       tabs={[
-        { id: "Sync", title: t("tab.sync"), icon: tabIcons.Sync, content: state ? panels.Sync : startup },
-        { id: "Folders", title: t("tab.folders"), icon: tabIcons.Folders, content: state ? panels.Folders : startup },
-        { id: "Server", title: t("tab.server"), icon: tabIcons.Server, content: state ? panels.Server : startup },
-        { id: "Config", title: t("tab.config"), icon: tabIcons.Config, content: state ? panels.Config : startup },
+        { id: "Sync", title: t("tab.sync"), icon: tabIcons.Sync,
+          content: state ? <SyncTab status={state.status} /> : startup },
+        { id: "Folders", title: t("tab.folders"), icon: tabIcons.Folders,
+          content: state
+            ? <FoldersTab config={state.config} homeDir={state.home_dir}
+                          onChanged={onSaved} />
+            : startup },
+        { id: "Server", title: t("tab.server"), icon: tabIcons.Server,
+          content: state
+            ? (drafts
+                ? <ServerTab drafts={drafts} setDrafts={setDraft}
+                             config={state.config} onSaved={onSaved} />
+                : <LoadingState compact />)
+            : startup },
+        { id: "Config", title: t("tab.config"), icon: tabIcons.Config,
+          content: state
+            ? (drafts
+                ? <ConfigTab drafts={drafts} setDrafts={setDraft}
+                             config={state.config} onSaved={onSaved} />
+                : <LoadingState compact />)
+            : startup },
       ]}
     />
   </>;
