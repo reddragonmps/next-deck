@@ -8,7 +8,10 @@ handling (per-target runs fed real paths, MKCOL folder creation, flatpak
 exposure, watcher coverage of link targets), the link_runs contract
 (watcher-driven pair syncs are tree-only; manual, boot and periodic requests
 include the links), the etag gate (webdav_etag primitive + the engine's skip
-decisions), the network-availability gate, the game-running gate
+decisions, probe-skip on a quiet root, the both-sides warning), conflict
+handling (detection of the client's conflicted copies, keep-local /
+keep-cloud resolution, the watcher's conflict-name filter, the upload pin),
+the network-availability gate, the game-running gate
 (frontend game-session signal: deferral, exit catch-up, toggle-off
 resume), sync-completion
 notifications, the inotify watch tree (tree build, auto-watch, subtree drop,
@@ -108,7 +111,8 @@ def make_plugin(mod, transcript=None, fake_env=None):
         os.environ["NEXTDECK_FAKE_TRANSCRIPT"] = transcript
     for k, v in (fake_env or {}).items():
         os.environ[k] = str(v)
-    return mod.Plugin(engine_binary=[PY, FAKE])
+    mod.engine.resolve = lambda: [PY, FAKE]
+    return mod.Plugin()
 
 
 def make_config(**overrides):
@@ -122,6 +126,9 @@ def make_config(**overrides):
         # off by default in tests so a plugin load never syncs on its own;
         # the boot-sync test opts in explicitly
         "sync_on_boot": False,
+        # off by default in tests so no unrelated test has a wake timer
+        # armed; the wake test opts in explicitly
+        "sync_on_wake": False,
         # on like production; setup_test stubs the scan to False, so the
         # game gate never fires unless a test opts in
         "pause_sync_on_game": True,
@@ -147,6 +154,12 @@ def fd_count():
 def sched_fd(plugin):
     """Persistent fds the scheduler holds (the CLOCK_BOOTTIME timerfd)."""
     return 1 if plugin.scheduler._timerfd is not None else 0
+
+
+def wake_fd(plugin):
+    """Persistent fd the wake detector holds (its CLOCK_BOOTTIME timerfd)."""
+    wake = getattr(plugin, "wake", None)
+    return 1 if wake is not None and wake._timerfd is not None else 0
 
 
 def netlink_fd(plugin):
@@ -223,6 +236,7 @@ def test_config_validation(mod, settings):
         (make_config(watch_changes="yes"), "boolean"),
         (make_config(follow_symlinks="yes"), "boolean"),
         (make_config(sync_on_boot="yes"), "boolean"),
+        (make_config(sync_on_wake="yes"), "boolean"),
         (make_config(pause_sync_on_game="yes"), "boolean"),
         (make_config(pairs=[pair("A", "", ""), pair("A", "", "")]), "unique"),
         (make_config(pairs=[pair("", "", "")]), "name"),
@@ -343,7 +357,7 @@ async def test_sync_engine(mod, settings):
             assert r["nice"] >= mod.nextcloudcmd.NICE, "child must be reniced"
         assert plugin.status["last_sync_at"], "success must stamp last_sync"
         assert any("using nextcloudcmd argv" in l for l in log_lines(plugin))
-        assert fd_count() == fd_base + 1 + sched_fd(plugin) + netlink_fd(plugin)   # watcher + scheduler + netlink fds
+        assert fd_count() == fd_base + 1 + sched_fd(plugin) + wake_fd(plugin) + netlink_fd(plugin)   # watcher + scheduler + wake + netlink fds
     finally:
         await plugin._unload()
     assert fd_count() == fd_base
@@ -367,6 +381,43 @@ async def test_sync_failure(mod, settings):
                    for l in log_lines(plugin))
     finally:
         await plugin._unload()
+
+
+@integration("worknet")
+async def test_worker_crash_net(mod, settings):
+    """An unexpected exception inside the worker must never die silently:
+    the cause goes to the log ring, the status flips to error (never
+    stuck at syncing), and the loop survives to run the next request."""
+    transcript = os.path.join(settings, "t.jsonl")
+    a = os.path.join(settings, "A"); os.mkdir(a)
+    write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
+    etags = {"/Docs": '"root-1"'}
+    orig = mod.webdav.webdav_etag
+    mod.webdav.webdav_etag = lambda base_url, user, password, dav_path: (
+        etags.get(dav_path), None)
+    plugin = make_plugin(mod, transcript)
+    await plugin._main()
+    try:
+        orig_run_pair = plugin.engine._run_pair
+
+        async def crash(*args, **kwargs):
+            raise RuntimeError("injected crash")
+
+        plugin.engine._run_pair = crash
+        await plugin.sync_now()
+        assert await wait_until(lambda: plugin.status["state"] == "error")
+        assert any("sync worker crashed" in l and "injected crash" in l
+                   for l in log_lines(plugin))
+        assert not plugin.engine.running
+        # the loop survives: a fresh worker runs the next request normally
+        plugin.engine._run_pair = orig_run_pair
+        await plugin.sync_now()
+        assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
+        assert await wait_until(lambda: plugin.status["state"] == "idle")
+    finally:
+        mod.webdav.webdav_etag = orig
+        await plugin._unload()
+    await assert_no_stray_tasks()
 
 
 @integration("boot")
@@ -782,7 +833,8 @@ async def test_symlink_flatpak_filesystem(mod, settings):
     os.chmod(fake_flatpak, 0o755)
     os.environ["NEXTDECK_FAKE_TRANSCRIPT"] = transcript
 
-    plugin = mod.Plugin(engine_binary=[fake_flatpak])
+    mod.engine.resolve = lambda: [fake_flatpak]
+    plugin = mod.Plugin()
     await plugin._main()
     try:
         await plugin.sync_now()
@@ -1036,20 +1088,25 @@ async def test_etag_gate(mod, settings):
     plugin = make_plugin(mod, transcript)
     await plugin._main()
     try:
-        # first pass: no baselines yet -> full unfiltered run, root recorded
+        # first pass: no baselines yet -> full unfiltered run, root recorded;
+        # the probes are the pre-run gate probe + the post-run warning ref
         await plugin.sync_now()
         assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
         assert await wait_until(lambda: plugin.status["state"] == "idle")
-        assert probes == ["/Docs"], probes
+        assert probes == ["/Docs", "/Docs"], probes
         assert plugin.engine._root_etags.get("Docs") == '"root-1"'
+        assert plugin.engine._root_warn_etags.get("Docs") == '"root-1"'
 
         # unchanged on both sides: the watcher covers the tree, so the
-        # unchanged root etag skips the scope
+        # unchanged root etag skips the scope — and the worker survives
+        # the skip (a scope function returning anything but a RunResult
+        # kills the worker task and strands the status at "syncing")
         await plugin.sync_now()
         assert await wait_until(lambda: any(
             "nothing changed locally or on the server" in l
             for l in log_lines(plugin)))
         assert len(read_transcript(transcript)) == 1, "must not have run"
+        assert await wait_until(lambda: plugin.status["state"] == "idle")
 
         # server-side change: the root etag moved -> tree runs, new baseline
         etags["/Docs"] = '"root-2"'
@@ -1113,6 +1170,398 @@ async def test_etag_gate_links(mod, settings):
         assert plugin.engine._link_etags.get(("Docs", "sub")) == '"link-2"'
     finally:
         mod.webdav.webdav_etag = orig
+        await plugin._unload()
+    await assert_no_stray_tasks()
+
+
+@integration("conflicts-unit")
+def test_conflicts_module(mod, settings):
+    import backend.conflicts as cf
+    assert cf.is_conflict_name("save (conflicted copy 2026-12-10 110000).sav")
+    assert cf.is_conflict_name("save (conflicted copy deck 2026-12-10 110000).sav")
+    assert cf.is_conflict_name("legacy_conflict-20261210.sav")
+    assert not cf.is_conflict_name("save.sav")
+    assert not cf.is_conflict_name(".sync_abc.db")
+
+    root = os.path.join(settings, "root")
+    os.makedirs(os.path.join(root, "emu"))
+    conflict_rel = "emu/save (conflicted copy 2026-12-10 110000).sav"
+    with open(os.path.join(root, "emu", "save.sav"), "w", encoding="utf-8") as fh:
+        fh.write("server")
+
+    assert cf.scan_conflicts(root) == []
+    with open(os.path.join(root, conflict_rel), "w", encoding="utf-8") as fh:
+        fh.write("local")
+    assert cf.scan_conflicts(root) == [conflict_rel]
+
+    assert cf.base_path(conflict_rel) == "emu/save.sav"
+    assert cf.base_path("emu/save (conflicted copy deck 2026-12-10 110000).sav") \
+        == "emu/save.sav"
+    assert cf.base_path("emu/legacy_conflict-20261210.sav") == "emu/legacy.sav"
+    assert cf.base_path("emu/save.sav") is None
+
+    old = 1_000_000_000
+    os.utime(os.path.join(root, conflict_rel), (old, old))
+    ok, err = cf.resolve(root, conflict_rel, "local")
+    assert ok and err is None
+    assert not os.path.exists(os.path.join(root, conflict_rel))
+    with open(os.path.join(root, "emu", "save.sav"), encoding="utf-8") as fh:
+        assert fh.read() == "local"
+    assert os.path.getmtime(os.path.join(root, "emu", "save.sav")) != old
+
+    with open(os.path.join(root, conflict_rel), "w", encoding="utf-8") as fh:
+        fh.write("local2")
+    ok, err = cf.resolve(root, conflict_rel, "cloud")
+    assert ok and err is None
+    assert not os.path.exists(os.path.join(root, conflict_rel))
+    with open(os.path.join(root, "emu", "save.sav"), encoding="utf-8") as fh:
+        assert fh.read() == "local"
+
+    ok, err = cf.resolve(root, "emu/save.sav", "local")
+    assert not ok and "no conflict tag" in err
+    ok, err = cf.resolve(root, "emu/save.sav", "sideways")
+    assert not ok and "unknown resolution" in err
+
+
+@integration("conflicts-detect")
+async def test_conflict_detection(mod, settings):
+    transcript = os.path.join(settings, "t.jsonl")
+    a = os.path.join(settings, "A"); os.mkdir(a)
+    conflict_rel = "save (conflicted copy 2026-12-10 110000).sav"
+    with open(os.path.join(a, conflict_rel), "w", encoding="utf-8") as fh:
+        fh.write("local")
+    write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
+    orig_emit = decky.emit
+    events = []
+
+    async def fake_emit(event, *args):
+        events.append((event, args))
+
+    decky.emit = fake_emit
+    try:
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            await plugin.sync_now()
+            assert await wait_until(lambda: plugin.status["conflicts"] == [
+                {"pair": "Docs", "rel": None, "path": conflict_rel}])
+            assert await wait_until(lambda: any(
+                e == "nextdeck/conflicts" and args[0] == {"count": 1}
+                for e, args in events))
+            assert any("conflicted file(s)" in l for l in log_lines(plugin))
+            # a later run re-detects the unresolved file but does not re-notify
+            await plugin.sync_now()
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 2)
+            assert await wait_until(lambda: plugin.status["state"] == "idle")
+            assert plugin.status["conflicts"] == [
+                {"pair": "Docs", "rel": None, "path": conflict_rel}]
+            assert [args[0] for e, args in events
+                    if e == "nextdeck/conflicts"] == [{"count": 1}]
+            got = await plugin.get_conflicts()
+            assert got == {"conflicts": [
+                {"pair": "Docs", "rel": None, "path": conflict_rel}]}
+        finally:
+            await plugin._unload()
+    finally:
+        decky.emit = orig_emit
+    await assert_no_stray_tasks()
+
+
+@integration("conflicts-resolve")
+async def test_conflict_resolution(mod, settings):
+    transcript = os.path.join(settings, "t.jsonl")
+    a = os.path.join(settings, "A"); os.mkdir(a)
+    conflict_rel = "save (conflicted copy 2026-12-10 110000).sav"
+    with open(os.path.join(a, conflict_rel), "w", encoding="utf-8") as fh:
+        fh.write("local")
+    with open(os.path.join(a, "save.sav"), "w", encoding="utf-8") as fh:
+        fh.write("server")
+    write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
+    plugin = make_plugin(mod, transcript)
+    await plugin._main()
+    try:
+        await plugin.sync_now()
+        assert await wait_until(lambda: plugin.status["conflicts"])
+        assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
+        assert await wait_until(lambda: plugin.status["state"] == "idle")
+
+        # keep-local: the copy is renamed back over the original and the
+        # scope is re-requested, so the next run uploads the local version
+        result = await plugin.resolve_conflicts(
+            [{"pair": "Docs", "rel": None, "path": conflict_rel,
+              "keep": "local"}])
+        assert result["resolved"] == [
+            {"pair": "Docs", "rel": None, "path": conflict_rel}]
+        assert not result["failed"]
+        assert not os.path.exists(os.path.join(a, conflict_rel))
+        with open(os.path.join(a, "save.sav"), encoding="utf-8") as fh:
+            assert fh.read() == "local"
+        assert plugin.status["conflicts"] == []
+        assert await wait_until(lambda: len(read_transcript(transcript)) >= 2)
+        assert await wait_until(lambda: plugin.status["state"] == "idle")
+        await asyncio.sleep(DEBOUNCE * 4)
+        n = len(read_transcript(transcript))
+        await asyncio.sleep(DEBOUNCE * 4)
+        assert len(read_transcript(transcript)) == n, \
+            "resolution must not loop into runaway re-syncs"
+
+        # keep-cloud: the copy is deleted (the server version already sits
+        # at the original name) and no re-run is requested
+        with open(os.path.join(a, conflict_rel), "w", encoding="utf-8") as fh:
+            fh.write("local2")
+        await plugin.sync_now()
+        assert await wait_until(lambda: len(plugin.status["conflicts"]) == 1)
+        result = await plugin.resolve_conflicts(
+            [{"pair": "Docs", "rel": None, "path": conflict_rel,
+              "keep": "cloud"}])
+        assert result["resolved"] == [
+            {"pair": "Docs", "rel": None, "path": conflict_rel}]
+        assert not os.path.exists(os.path.join(a, conflict_rel))
+        assert plugin.status["conflicts"] == []
+        n = len(read_transcript(transcript))
+        await asyncio.sleep(DEBOUNCE * 4)
+        assert len(read_transcript(transcript)) == n, \
+            "keep-cloud must not request a re-run"
+
+        # a copy deleted outside the dialog self-heals: the entry drops
+        # and the decision reports resolved — there is nothing left to
+        # keep or discard, and the entry could never clear otherwise
+        with open(os.path.join(a, conflict_rel), "w", encoding="utf-8") as fh:
+            fh.write("local3")
+        await plugin.sync_now()
+        assert await wait_until(lambda: len(plugin.status["conflicts"]) == 1)
+        os.remove(os.path.join(a, conflict_rel))
+        result = await plugin.resolve_conflicts(
+            [{"pair": "Docs", "rel": None, "path": conflict_rel,
+              "keep": "cloud"}])
+        assert result["resolved"] == [
+            {"pair": "Docs", "rel": None, "path": conflict_rel}]
+        assert not result["failed"]
+        assert plugin.status["conflicts"] == []
+        assert any("no longer exists" in l for l in log_lines(plugin))
+
+        # unknown decisions are ignored; invalid payloads are rejected
+        result = await plugin.resolve_conflicts(
+            [{"pair": "Docs", "rel": None, "path": "ghost.sav",
+              "keep": "local"}])
+        assert result == {"resolved": [], "failed": []}
+        try:
+            await plugin.resolve_conflicts([{"pair": "Docs", "keep": "local"}])
+            raise AssertionError("invalid decision must raise")
+        except mod.ConfigError:
+            pass
+        # decisions must stay inside the pair: relative paths, no ".." escape
+        for bad in ([{"pair": "Docs", "rel": None, "path": "../escape",
+                      "keep": "local"}],
+                    [{"pair": "Docs", "rel": "a/../../b", "path": "f",
+                      "keep": "local"}],
+                    [{"pair": "Docs", "rel": None, "path": "/abs",
+                      "keep": "local"}]):
+            try:
+                await plugin.resolve_conflicts(bad)
+                raise AssertionError(
+                    "escaping decision must raise: {!r}".format(bad))
+            except mod.ConfigError:
+                pass
+    finally:
+        await plugin._unload()
+    await assert_no_stray_tasks()
+
+
+@integration("watcher-conflicts")
+async def test_watcher_conflict_filter(mod, settings):
+    a, target = _make_link_tree(settings)
+    write_config(mod, settings, make_config(
+        pairs=[pair("Docs", a, "/Docs")], follow_symlinks=True))
+    plugin = make_plugin(mod, None)
+    await plugin._main()
+    try:
+        recorded = []
+        plugin.on_fs_change = lambda scopes: recorded.append(set(scopes))
+        # a conflicted copy inside a link target routes nothing (the client
+        # excludes such names from syncing; the engine owns them)
+        with open(os.path.join(
+                target, "save (conflicted copy 2026-12-10 110000).sav"),
+                "w", encoding="utf-8") as fh:
+            fh.write("x")
+        with open(os.path.join(a, "marker.txt"), "w", encoding="utf-8") as fh:
+            fh.write("x")
+        assert await wait_until(lambda: any("Docs" in s for s in recorded))
+        await asyncio.sleep(DEBOUNCE)
+        assert all(s == {"Docs"} for s in recorded), recorded
+        # an ordinary new file in the same target still routes to the link
+        recorded.clear()
+        with open(os.path.join(target, "fresh.bin"), "w", encoding="utf-8") as fh:
+            fh.write("x")
+        assert await wait_until(
+            lambda: any(("link", "Docs", "sub") in s for s in recorded))
+    finally:
+        await plugin._unload()
+    await assert_no_stray_tasks()
+
+
+@integration("both-sides")
+async def test_both_sides_warning(mod, settings):
+    transcript = os.path.join(settings, "t.jsonl")
+    a = os.path.join(settings, "A"); os.mkdir(a)
+    write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
+    etags = {"/Docs": '"root-1"'}
+
+    def fake_etag(base_url, user, password, dav_path):
+        return etags.get(dav_path), None
+
+    orig = mod.webdav.webdav_etag
+    mod.webdav.webdav_etag = fake_etag
+    try:
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            await plugin.sync_now()
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
+            assert await wait_until(lambda: plugin.status["state"] == "idle")
+            assert plugin.engine._root_etags.get("Docs") == '"root-1"'
+            assert not any("changed on the server and locally" in l
+                           for l in log_lines(plugin))
+
+            # server-side change + local change: the watcher settle probes
+            # the moved root, warns, and still runs (dirty forces it)
+            etags["/Docs"] = '"root-2"'
+            with open(os.path.join(a, "new.txt"), "w", encoding="utf-8") as fh:
+                fh.write("x")
+            assert await wait_until(lambda: len(read_transcript(transcript)) == 2)
+            assert await wait_until(lambda: any(
+                "changed on the server and locally" in l
+                for l in log_lines(plugin)))
+        finally:
+            await plugin._unload()
+    finally:
+        mod.webdav.webdav_etag = orig
+    await assert_no_stray_tasks()
+
+
+@integration("both-sides-fp")
+async def test_both_sides_no_false_positive(mod, settings):
+    # regression: watcher-driven runs left the baseline None (tree) or
+    # stale (link), so every following dirty scope was warned about as
+    # "changed on the server" — although the only thing that moved the
+    # etag was the plugin's own upload. The warning now reads the
+    # post-run reference instead.
+    transcript = os.path.join(settings, "t.jsonl")
+    a = os.path.join(settings, "A"); os.mkdir(a)
+    write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
+    probes = []
+    external = [False]
+
+    def fake_etag(base_url, user, password, dav_path):
+        probes.append(dav_path)
+        n = probes.count(dav_path)
+        if external[0]:
+            return '"root-3"', None
+        if n == 1:
+            return '"root-1"', None
+        return '"root-2"', None
+
+    orig = mod.webdav.webdav_etag
+    mod.webdav.webdav_etag = fake_etag
+    try:
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            # run 1 (watcher-driven, like a game exit): the pre-run probe
+            # sees root-1, the run's upload moves the server to root-2,
+            # and the post-run probe records that as the reference.
+            with open(os.path.join(a, "s1.txt"), "w", encoding="utf-8") as fh:
+                fh.write("x")
+            assert await wait_until(
+                lambda: len(read_transcript(transcript)) == 1)
+            await asyncio.sleep(DEBOUNCE * 2)
+            assert plugin.engine._root_warn_etags.get("Docs") == '"root-2"'
+            assert not any("changed on the server and locally" in l
+                           for l in log_lines(plugin))
+
+            # run 2 with NO external change: the probe still sees root-2
+            # (== the reference) — the old code warned here.
+            with open(os.path.join(a, "s2.txt"), "w", encoding="utf-8") as fh:
+                fh.write("x")
+            assert await wait_until(
+                lambda: len(read_transcript(transcript)) == 2)
+            await asyncio.sleep(DEBOUNCE * 2)
+            assert not any("changed on the server and locally" in l
+                           for l in log_lines(plugin))
+
+            # a genuine external change (root-3) + a local change warns.
+            external[0] = True
+            with open(os.path.join(a, "s3.txt"), "w", encoding="utf-8") as fh:
+                fh.write("x")
+            assert await wait_until(
+                lambda: len(read_transcript(transcript)) == 3)
+            await asyncio.sleep(DEBOUNCE * 2)
+            assert any("changed on the server and locally" in l
+                       for l in log_lines(plugin))
+        finally:
+            await plugin._unload()
+    finally:
+        mod.webdav.webdav_etag = orig
+    await assert_no_stray_tasks()
+
+
+@integration("probe-skip")
+async def test_link_probe_skip(mod, settings):
+    transcript = os.path.join(settings, "t.jsonl")
+    a, _target = _make_link_tree(settings)
+    write_config(mod, settings, make_config(
+        pairs=[pair("Docs", a, "/Docs")], follow_symlinks=True))
+    allow_mkcol(mod)
+    etags = {"/Docs": '"root-1"', "/Docs/sub": '"link-1"'}
+    probes = []
+
+    def fake_etag(base_url, user, password, dav_path):
+        probes.append(dav_path)
+        return etags.get(dav_path), None
+
+    orig = mod.webdav.webdav_etag
+    mod.webdav.webdav_etag = fake_etag
+    plugin = make_plugin(mod, transcript)
+    await plugin._main()
+    try:
+        # no baselines: root + link both probed, tree + link both run;
+        # each run then probes once more for its warning reference
+        ok, runs, failed = await plugin.engine._run_pair(
+            "Docs", None, link_runs=True)
+        assert ok and runs == 2 and failed == 0
+        assert probes[:2] == ["/Docs", "/Docs/sub"], probes
+        assert sorted(probes[2:]) == ["/Docs", "/Docs/sub"], probes
+
+        # root quiet + link dirty: the root etag proves every link
+        # folder unchanged, so the dirty link runs with no per-link probe
+        probes.clear()
+        plugin.engine._dirty.add(("link", "Docs", "sub"))
+        ok, runs, failed = await plugin.engine._run_pair(
+            "Docs", None, link_runs=True)
+        assert ok and runs == 1 and failed == 0
+        assert probes == ["/Docs", "/Docs/sub"], probes
+        assert ("link", "Docs", "sub") not in plugin.engine._dirty
+        assert len(read_transcript(transcript)) == 3
+    finally:
+        mod.webdav.webdav_etag = orig
+        await plugin._unload()
+    await assert_no_stray_tasks()
+
+
+@integration("env-pin")
+async def test_conflict_upload_pin(mod, settings):
+    transcript = os.path.join(settings, "t.jsonl")
+    a = os.path.join(settings, "A"); os.mkdir(a)
+    write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
+    plugin = make_plugin(mod, transcript)
+    await plugin._main()
+    try:
+        await plugin.sync_now()
+        assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
+        rec = read_transcript(transcript)[0]
+        assert rec["upload_conflict_files"] == "0"
+        assert rec["nc_user"] == USER
+    finally:
         await plugin._unload()
     await assert_no_stray_tasks()
 
@@ -1196,6 +1645,12 @@ async def test_network_recovery_unavailable(mod, settings):
     real_socket = mod.network.socket
 
     class BrokenNetlink:
+        """A socket module failing the way a blocked netlink does in
+        production: the constants exist, creation raises."""
+        AF_NETLINK = real_socket.AF_NETLINK
+        SOCK_RAW = real_socket.SOCK_RAW
+        NETLINK_ROUTE = real_socket.NETLINK_ROUTE
+
         @staticmethod
         def socket(*args, **kwargs):
             raise OSError("netlink blocked")
@@ -1208,7 +1663,7 @@ async def test_network_recovery_unavailable(mod, settings):
         assert any("network-recovery listener unavailable" in l
                    for l in log_lines(plugin))
         assert plugin.route_listener._sock is None
-        assert fd_count() == fd_base + 1 + sched_fd(plugin)
+        assert fd_count() == fd_base + 1 + sched_fd(plugin) + wake_fd(plugin)
         # degraded mode: manual sync still works
         await plugin.sync_now()
         assert await wait_until(
@@ -1315,7 +1770,8 @@ async def test_sync_notifications(mod, settings):
     allow_mkcol(mod)
     orig_emit = decky.emit
     try:
-        # success: one notification per completed scope
+        # success: ONE notification per pair per cycle — the cycle's
+        # scopes aggregate into it
         events = []
 
         async def fake_emit(event, *args):
@@ -1325,31 +1781,46 @@ async def test_sync_notifications(mod, settings):
         transcript = os.path.join(settings, "t.jsonl")
         plugin = make_plugin(mod, transcript)
         await plugin._main()
+
+        def synced():
+            return [args[0] for e, args in events
+                    if e == "nextdeck/synced"]
+
         try:
             # a pair scope runs tree + its links as ONE scope: one
-            # notification for the whole scope
+            # notification for the whole pair
             await plugin.sync_now()
             assert await wait_until(
                 lambda: len(read_transcript(transcript)) == 2)
             assert await wait_until(
-                lambda: [args[0] for e, args in events
-                         if e == "nextdeck/synced"]
-                == [{"pair": "Docs", "rel": None, "ok": True}])
+                lambda: synced() == [{"pair": "Docs", "ok": True}])
             # a change inside the link target syncs just that link —
-            # its own notification, with the link's rel path
+            # its own cycle, its own single notification
             with open(os.path.join(target, "f.txt"), "w",
                       encoding="utf-8") as fh:
                 fh.write("x")
             assert await wait_until(
                 lambda: len(read_transcript(transcript)) == 3)
             assert await wait_until(
-                lambda: {"pair": "Docs", "rel": "sub", "ok": True}
-                in [args[0] for e, args in events
-                    if e == "nextdeck/synced"])
+                lambda: synced() == [{"pair": "Docs", "ok": True},
+                                     {"pair": "Docs", "ok": True}])
+            # a tree file and a link target changing in the SAME settle
+            # batch = one cycle with two scopes = still one notification
+            with open(os.path.join(a, "t.txt"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("y")
+            with open(os.path.join(target, "g.txt"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("z")
+            assert await wait_until(
+                lambda: len(read_transcript(transcript)) == 5, timeout=8)
+            assert await wait_until(
+                lambda: synced() == [{"pair": "Docs", "ok": True}] * 3)
         finally:
             await plugin._unload()
 
-        # a failed sync notifies too, with ok=False
+        # a failed sync notifies once too, with ok=False — even when
+        # several of the pair's runs failed
         events2 = []
 
         async def fake_emit2(event, *args):
@@ -1363,8 +1834,12 @@ async def test_sync_notifications(mod, settings):
             await plugin2.sync_now()
             assert await wait_until(lambda: any(
                 e == "nextdeck/synced"
-                and args[0] == {"pair": "Docs", "rel": None, "ok": False}
+                and args[0] == {"pair": "Docs", "ok": False}
                 for e, args in events2))
+            assert not any(
+                e == "nextdeck/synced"
+                and args[0] != {"pair": "Docs", "ok": False}
+                for e, args in events2)
         finally:
             await plugin2._unload()
     finally:
@@ -1864,6 +2339,82 @@ async def test_watcher_symlinks(mod, settings):
 # watcher
 # --------------------------------------------------------------------------
 
+@integration("contentfilter")
+async def test_watcher_content_filter(mod, settings):
+    transcript = os.path.join(settings, "t.jsonl")
+    a = os.path.join(settings, "A"); os.mkdir(a)
+    write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
+    plugin = make_plugin(mod, transcript)
+    await plugin._main()
+    try:
+        w = plugin.watcher
+        f = os.path.join(a, "save.bin")
+        # first write: caches the content, syncs
+        with open(f, "wb") as fh:
+            fh.write(b"v1")
+        assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
+        await asyncio.sleep(DEBOUNCE * 3)
+        assert w._content_cache.get(f), "the close-write must cache content"
+
+        # contentless close-write (opened for writing, nothing written):
+        # the content check must filter it — no dirty mark, no sync
+        with open(f, "ab"):
+            pass
+        await asyncio.sleep(DEBOUNCE * 4)
+        assert len(read_transcript(transcript)) == 1, \
+            "a close-write that changed no content must not sync"
+
+        # a real content change still syncs (and refreshes the cache)
+        with open(f, "wb") as fh:
+            fh.write(b"v2")
+        assert await wait_until(lambda: len(read_transcript(transcript)) == 2)
+        await asyncio.sleep(DEBOUNCE * 3)
+        with open(f, "ab"):
+            pass
+        await asyncio.sleep(DEBOUNCE * 4)
+        assert len(read_transcript(transcript)) == 2, \
+            "the refreshed cache must filter the next contentless close"
+
+        # delete + recreate with identical content: the eviction must
+        # dirty-mark the recreation (no drift)
+        os.remove(f)
+        assert await wait_until(lambda: len(read_transcript(transcript)) == 3)
+        with open(f, "wb") as fh:
+            fh.write(b"v2")
+        assert await wait_until(lambda: len(read_transcript(transcript)) == 4)
+
+        # oversized files are never filtered — even a contentless
+        # close-write on one still syncs (the safe direction)
+        mod.watcher._CONTENT_HASH_MAX = 4
+        try:
+            big = os.path.join(a, "big.bin")
+            with open(big, "wb") as fh:
+                fh.write(b"0123456789")
+            assert await wait_until(
+                lambda: len(read_transcript(transcript)) == 5)
+            with open(big, "ab"):
+                pass
+            assert await wait_until(
+                lambda: len(read_transcript(transcript)) == 6)
+        finally:
+            mod.watcher._CONTENT_HASH_MAX = 16 * 1024 * 1024
+
+        # a subtree dropped at runtime evicts its cache entries — they
+        # cannot accumulate until the next watch-tree rebuild
+        sub = os.path.join(a, "sub")
+        os.mkdir(sub)
+        assert await wait_until(lambda: sub in watched(w), timeout=5)
+        sf = os.path.join(sub, "s.bin")
+        with open(sf, "wb") as fh:
+            fh.write(b"s1")
+        assert await wait_until(lambda: w._content_cache.get(sf))
+        shutil.rmtree(sub)
+        assert await wait_until(lambda: sf not in w._content_cache)
+    finally:
+        await plugin._unload()
+    await assert_no_stray_tasks()
+
+
 @integration("watcher")
 async def test_watcher(mod, settings):
     transcript = os.path.join(settings, "t.jsonl")
@@ -1883,7 +2434,7 @@ async def test_watcher(mod, settings):
         assert w.ino is not None and w.available
         assert watched(w) == {a, sub1, sub2, b}, watched(w)
         assert plugin.status["watcher"] == "on"
-        assert fd_count() == fd_base + 1 + sched_fd(plugin) + netlink_fd(plugin)
+        assert fd_count() == fd_base + 1 + sched_fd(plugin) + wake_fd(plugin) + netlink_fd(plugin)
 
         # burst -> exactly one debounced sync
         f1 = os.path.join(a, "f1.txt")
@@ -1915,17 +2466,17 @@ async def test_watcher(mod, settings):
                             for p in watched(w)), timeout=5)
         assert a in watched(w) and sub2 in watched(w)
         assert any("dropped" in l and "watch" in l for l in log_lines(plugin))
-        assert fd_count() == fd_base + 1 + sched_fd(plugin) + netlink_fd(plugin), "dropping watches must not leak fds"
+        assert fd_count() == fd_base + 1 + sched_fd(plugin) + wake_fd(plugin) + netlink_fd(plugin), "dropping watches must not leak fds"
 
         # toggle off/on via save_config
         await plugin.save_config(make_config(pairs=pairs, watch_changes=False))
         assert w.ino is None and not w._wds
         assert plugin.status["watcher"] == "off"
-        assert fd_count() == fd_base + sched_fd(plugin) + netlink_fd(plugin), "disarm must close the inotify fd"
+        assert fd_count() == fd_base + sched_fd(plugin) + wake_fd(plugin) + netlink_fd(plugin), "disarm must close the inotify fd"
         await plugin.save_config(make_config(pairs=pairs, watch_changes=True))
         assert w.ino is not None and a in watched(w)
         assert plugin.status["watcher"] == "on"
-        assert fd_count() == fd_base + 1 + sched_fd(plugin) + netlink_fd(plugin), "re-arm must open exactly one new fd"
+        assert fd_count() == fd_base + 1 + sched_fd(plugin) + wake_fd(plugin) + netlink_fd(plugin), "re-arm must open exactly one new fd"
     finally:
         await plugin._unload()
     assert fd_count() == fd_base
@@ -1950,7 +2501,7 @@ async def test_watcher_unavailable(mod, settings):
         assert plugin.watcher.ino is None
         assert plugin.status["watcher"] == "unavailable"
         assert any("watcher disabled" in l for l in log_lines(plugin))
-        assert fd_count() == fd_base + sched_fd(plugin) + netlink_fd(plugin)
+        assert fd_count() == fd_base + sched_fd(plugin) + wake_fd(plugin) + netlink_fd(plugin)
         # degraded mode: manual sync still works
         await plugin.sync_now()
         assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
@@ -2076,6 +2627,56 @@ async def test_scheduler_disabled(mod, settings):
             sync_interval_value=30, sync_interval_unit="m", pairs=pairs))
         assert any("interval set to 30 m" in l for l in log_lines(plugin))
     finally:
+        await plugin._unload()
+    await assert_no_stray_tasks()
+
+
+@integration("wake")
+async def test_sync_on_wake(mod, settings):
+    transcript = os.path.join(settings, "t.jsonl")
+    a = os.path.join(settings, "A"); os.mkdir(a)
+    pairs = [pair("Docs", a, "/Docs")]
+    write_config(mod, settings, make_config(pairs=pairs, sync_on_wake=True))
+    plugin = make_plugin(mod, transcript)
+    await plugin._main()
+    import backend.scheduler as sched
+    real_delta = sched._suspend_delta
+    deltas = [100.0]
+    sched._suspend_delta = lambda: deltas[0]
+    try:
+        wake = plugin.wake
+        assert any("sync on wake: enabled" in l for l in log_lines(plugin))
+        wake._delta = 100.0
+        wake._timerfd.arm(0.05)
+        # fires with no sleep in between: no sync
+        await asyncio.sleep(0.3)
+        assert not os.path.exists(transcript), \
+            "a fire without suspend must not sync"
+        # a fire after a simulated suspend: one full sync of every pair
+        deltas[0] = 160.0
+        assert await wait_until(
+            lambda: len(read_transcript(transcript)) == 1)
+        assert any("device resumed from suspend" in l
+                   for l in log_lines(plugin))
+        await asyncio.sleep(DEBOUNCE * 3)
+        assert len(read_transcript(transcript)) == 1, \
+            "quiet fires must not re-sync"
+        # the option off: save_config disarms; a simulated suspend never
+        # syncs
+        await plugin.save_config(make_config(pairs=pairs, sync_on_wake=False))
+        assert any("sync on wake: disabled" in l for l in log_lines(plugin))
+        deltas[0] = 300.0
+        await asyncio.sleep(0.3)
+        assert len(read_transcript(transcript)) == 1, \
+            "a disarmed detector must never sync"
+        # re-arm: the comparison is level-triggered, so the sleep that
+        # happened while disarmed is caught by the first fire
+        await plugin.save_config(make_config(pairs=pairs, sync_on_wake=True))
+        wake._timerfd.arm(0.05)
+        assert await wait_until(
+            lambda: len(read_transcript(transcript)) == 2)
+    finally:
+        sched._suspend_delta = real_delta
         await plugin._unload()
     await assert_no_stray_tasks()
 
@@ -2280,9 +2881,18 @@ TESTS = [
     test_game_gate,
     test_gate_exit_status,
     test_sync_notifications,
+    test_worker_crash_net,
     test_periodic_sync_includes_links,
     test_etag_gate,
     test_etag_gate_links,
+    test_conflicts_module,
+    test_conflict_detection,
+    test_conflict_resolution,
+    test_watcher_conflict_filter,
+    test_both_sides_warning,
+    test_both_sides_no_false_positive,
+    test_link_probe_skip,
+    test_conflict_upload_pin,
     test_fake_no_symlink_follow,
     test_webdav_mkcol,
     test_webdav_mkcol_https,
@@ -2294,11 +2904,13 @@ TESTS = [
     test_browse_rpc,
     test_watcher,
     test_watcher_symlinks,
+    test_watcher_content_filter,
     test_watcher_unavailable,
     test_overflow_resync,
     test_watcher_transient_error,
     test_scheduler,
     test_scheduler_disabled,
+    test_sync_on_wake,
     test_pair_rpcs,
     test_clean_unload,
     test_static_greps,

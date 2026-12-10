@@ -10,8 +10,9 @@ A [decky-loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin
 for [ArmadaOS](https://armadaos.dev/) that keeps local folders in sync with
 a Nextcloud server using `nextcloudcmd`.
 
-- Four sync triggers: manual ("Sync Now"), on boot, on a periodic interval,
-  and on local file changes (debounced watcher).
+- Five sync triggers: manual ("Sync Now"), on boot, on device wake (after
+  resuming from suspend), on a periodic interval, and on local file
+  changes (debounced watcher).
 - Syncs run only when the network is up and no game is running — during
   gameplay syncs are paused and run as a catch-up when the game exits.
   Every sync that happens raises a notification.
@@ -41,8 +42,8 @@ Install through the Decky UI — no terminal needed:
 Menu names can differ slightly between Decky versions.
 
 Requirement: [Nextcloud Desktop Client](https://flathub.org/en/apps/com.nextcloud.desktopclient.nextcloud) `nextcloudcmd` — the Nextcloud desktop client's command-line
-tool. On ArmadaOS the plugin uses the
-`com.nextcloud.desktopclient.nextcloud`.
+tool. On ArmadaOS the plugin reaches it through the
+`com.nextcloud.desktopclient.nextcloud` flatpak.
 
 ## Security risks
 
@@ -102,16 +103,19 @@ LB/RB.
 ### Settings tab
 
 **Sync every** interval — 0 disables periodic sync; otherwise the minimum
-is 30 seconds — plus toggles for **Sync on boot**, **Sync on directory
-change**, **Follow symlinks** (off by default) and **Pause sync during
-gameplay** (on by default). Press **Save**.
+is 30 seconds — plus toggles for **Sync on boot**, **Sync on device wake**,
+**Sync on directory change**, **Follow symlinks** (off by default) and
+**Pause sync during gameplay** (on by default). Press **Save**.
 
 ### Sync tab
 
 **Sync Now** runs every pair, **Show Logs** opens the live log dialog, and
 the tab shows the last-sync timestamp plus per-pair progress while syncing.
 Every sync raises a toast notification; a failed sync leaves a persistent
-error note until the next run.
+error note until the next run. When a file changed on the server and on
+this device at the same time, the client keeps both versions — the tab
+shows the conflict count and a **Resolve conflicts** dialog lets you keep
+the local or the cloud version of each file.
 
 ## License
 

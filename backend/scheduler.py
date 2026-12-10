@@ -97,7 +97,7 @@ class Scheduler:
         """Re-arm with the config's interval; 0 disables periodic sync."""
         value = self._plugin.config["sync_interval_value"]
         unit = self._plugin.config["sync_interval_unit"]
-        seconds = self._interval()
+        seconds = value * INTERVAL_UNITS[unit]
         if seconds > 0:
             self._plugin.log_buffer.log(
                 "periodic sync: interval set to {} {}".format(value, unit),
@@ -107,11 +107,6 @@ class Scheduler:
                                         host="info")
         self._timerfd.drain()
         self._timerfd.arm(seconds)
-
-    def _interval(self):
-        value = self._plugin.config["sync_interval_value"]
-        unit = self._plugin.config["sync_interval_unit"]
-        return float(value * INTERVAL_UNITS[unit])
 
     def stop(self):
         if self._timerfd is not None:
@@ -125,3 +120,76 @@ class Scheduler:
         pairs = [p["name"] for p in plugin.config["pairs"] if p["local"]]
         if not engine.running and pairs:
             engine.request(pairs)
+
+
+def _suspend_delta():
+    """CLOCK_BOOTTIME minus CLOCK_MONOTONIC — the kernel's accumulated
+    suspend time. Constant while the system runs; grows by the sleep
+    duration on every resume. A module-level function so the test suite
+    can substitute it."""
+    return (time.clock_gettime(time.CLOCK_BOOTTIME)
+            - time.clock_gettime(time.CLOCK_MONOTONIC))
+
+
+class WakeSync:
+    """Sync on device wake: a second CLOCK_BOOTTIME timerfd used purely as
+    a resume detector.
+
+    CHECK_S is a fixed cadence, not a sync interval: each fire compares
+    _suspend_delta() against the previous fire's value — growth means the
+    system slept in between, and with sync_on_wake on, every complete pair
+    is requested. The comparison is level-triggered, so a sleep that
+    happened while the timer was disarmed (option off) is still caught by
+    the first fire after re-arm; a sleep shorter than one period surfaces
+    on the next fire, at most CHECK_S after the resume.
+    """
+
+    CHECK_S = 10.0
+    MIN_SUSPEND_S = 0.05
+
+    def __init__(self, plugin):
+        self._plugin = plugin
+        self._timerfd = None
+        self._loop = None
+        self._delta = None
+
+    async def start(self):
+        self._loop = asyncio.get_running_loop()
+        timer = _BootTimerfd()
+        self._loop.add_reader(timer.fd, self._on_timerfd)
+        self._timerfd = timer
+        self._delta = _suspend_delta()
+        self.restart()
+
+    def restart(self):
+        """Arm the detector when sync_on_wake is on; disarm it otherwise."""
+        if self._plugin.config["sync_on_wake"]:
+            self._plugin.log_buffer.log("sync on wake: enabled", host="info")
+            seconds = self.CHECK_S
+        else:
+            self._plugin.log_buffer.log("sync on wake: disabled", host="info")
+            seconds = 0
+        self._timerfd.drain()
+        self._timerfd.arm(seconds)
+
+    def stop(self):
+        if self._timerfd is not None:
+            self._loop.remove_reader(self._timerfd.fd)
+            self._timerfd.close()
+            self._timerfd = None
+
+    def _on_timerfd(self):
+        self._timerfd.drain()
+        delta = _suspend_delta()
+        previous = self._delta
+        self._delta = delta
+        if previous is None or delta <= previous + self.MIN_SUSPEND_S:
+            return
+        plugin = self._plugin
+        pairs = [p["name"] for p in plugin.config["pairs"] if p["local"]]
+        if not pairs:
+            return
+        plugin.log_buffer.log(
+            "device resumed from suspend; syncing {} pair(s)".format(
+                len(pairs)), host="info")
+        plugin.engine.request(pairs)

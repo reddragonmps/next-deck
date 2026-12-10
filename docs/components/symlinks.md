@@ -26,8 +26,7 @@ and are reported as warnings.
   of `remote_path` not already in `ensured` (the session's set of dav paths
   already created — shared prefixes across links are not created twice).
   Stops at the first failing segment; later segments would fail behind it
-  anyway. Runs in the loop's default executor (urllib blocks, the event loop
-  must not). Returns `(ok, error)`.
+  anyway. Returns `(ok, error)`.
 
 `webdav_mkcol` is re-exported here because the test suite patches it at
 this module's name.

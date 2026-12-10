@@ -13,8 +13,8 @@ Locating the `nextcloudcmd` binary and the constants its runs share.
 Returns an argv prefix list, or `None` if absent. A missing binary is a log
 line, not a startup error: the plugin stays functional and a sync attempt
 logs the failure ("nextcloudcmd not found; probed ... — install one to
-enable sync"). The engine re-probes after every config save; an injected
-test binary is sticky.
+enable sync"). The engine re-probes after every config save. The test
+suite patches `resolve` itself — production code has no injection hook.
 
 ## Constants
 

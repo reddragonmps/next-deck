@@ -10,7 +10,7 @@ next manual, boot or periodic request.
 
 ## Watch tree
 
-`_wds` maps `{wd: [path, set(pair names)]}` — one watch per directory; a
+`_wds` maps `{wd: (path, set of pair names)}` — one watch per directory; a
 directory shared by overlapping pairs is ONE watch with an owner set, giving
 O(1) event-to-pairs mapping. New subdirectories are watched on
 `IN_CREATE|IN_ISDIR`; deleting/moving a watched dir drops its subtree
@@ -40,13 +40,51 @@ skips a scope on an unchanged etag only while this holds — without
 complete local coverage every full request runs unfiltered (see
 sync-engine.md's etag gate).
 
-## Client state files
+## Client state files and conflict files
 
 The Nextcloud desktop client keeps state files INSIDE each synced folder
 (`.nextcloudsync*`, `.owncloudsync*`, `.sync_<hash>.db`,
 `.csync_journal.db`). They are never content and `nextcloudcmd` rewrites
 them on every run — reacting to them would schedule a follow-up sync
 forever, so their events are dropped (`_is_client_state_file`).
+
+Conflict files — the "(conflicted copy ...)" files the client renames a
+locally-changed file to when it changed on both sides — are dropped by
+name too (`conflicts.is_conflict_name`, the client's own exclude rule).
+The engine owns them through detection plus the user's keep-local /
+keep-cloud choice (conflicts.md); their events must never dirty a scope
+or trigger a sync of their own.
+
+## Contentless close-writes (content filter)
+
+`IN_CLOSE_WRITE` fires whenever a file opened for writing is closed —
+even when nothing was written. Emulators routinely open save files at
+game boot without writing to them (content and mtime unchanged), and
+dirty-marking on such events would sync after every game session even
+when nothing was saved. Close-write events are therefore content-checked:
+a per-path sha256 cache (`_content_cache`, refreshed on every observed
+close-write) tells "closed with the bytes it already had" from "closed
+with new bytes" — unchanged drops the event (no dirty mark, no sync),
+changed or unknown dirty-marks as before. The filter is content-exact
+and fails safe: uncached, unreadable or files over `_CONTENT_HASH_MAX`
+(16 MiB) are never filtered — the over-sync direction is safe, a
+wrongly-dropped change is not. `IN_DELETE`/`IN_MOVED_FROM` evict the
+cache entry, so a delete + recreate with identical content still
+dirty-marks (CREATE/MOVED_TO always dirty-mark anyway). A subtree
+dropped at runtime evicts every entry under it immediately
+(`_drop_watches_under` — file-level eviction never sees files inside a
+dropped directory), and the cache resets when the watch tree is rebuilt
+(`_arm`): entries describing removed pairs or dropped subtrees cannot
+accumulate, and the cost of an eviction is one re-dirty per file
+afterwards — the same lazy-fill the first session pays, still over-sync
+direction.
+
+First observation of a file is never filtered (no cache entry): the
+session right after install pays one no-op sync per file, later
+contentless closes are filtered. `IN_MODIFY` events are never
+content-checked — they signal a real write, and hashing per write
+syscall would be O(n²); an identical-content write still dirty-marks
+via MODIFY (over-sync direction).
 
 ## Limits and degradation
 

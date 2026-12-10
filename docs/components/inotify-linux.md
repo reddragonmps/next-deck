@@ -1,8 +1,8 @@
 # inotify binding — `backend/inotify_linux.py`
 
-inotify(7) via ctypes. `libc` is loaded by soname (`libc.so.6`, falling
-back to the loaded image), never `find_library` — that can spawn
-`ldconfig` at plugin load, which the backend must never do.
+inotify(7) via ctypes. `libc` is loaded by soname (`libc.so.6`), never
+`find_library` — that can spawn `ldconfig` at plugin load, which the
+backend must never do.
 
 ## Why ctypes
 
@@ -21,5 +21,5 @@ layout is a fixed kernel ABI on every arch, so a small `struct.Struct`
 - `read()` — all queued events without blocking: loops `os.read` on the fd
   until `BlockingIOError`, unpacking each event header + NUL-padded name
   into `(wd, mask, name)` tuples. The watcher's loop reader calls this.
-- `_libc_soname` records which soname loaded libc — asserted by the dev
-  smoke test (`dev/smoke_inotify.py`).
+- The dev smoke test (`dev/smoke_inotify.py`) asserts the soname by spying
+  on `ctypes.CDLL` — the binding itself carries no test hook.

@@ -26,6 +26,7 @@ def _default_config():
         "watch_changes": True,
         "follow_symlinks": False,
         "sync_on_boot": True,
+        "sync_on_wake": True,
         "pause_sync_on_game": True,
         "pairs": [],
     }
@@ -84,6 +85,7 @@ def validate_config(cfg):
             ("watch_changes", True, "Sync on directory change"),
             ("follow_symlinks", False, "Follow symlinks"),
             ("sync_on_boot", True, "Sync on boot"),
+            ("sync_on_wake", True, "Sync on wake"),
             ("pause_sync_on_game", True, "Pause sync during gameplay")):
         value = cfg.get(key, default)
         if not isinstance(value, bool):
@@ -123,7 +125,8 @@ def validate_config(cfg):
 
 
 class ConfigStore:
-    """config.json in the plugin dir: atomic writes (tmp + os.replace), 0600."""
+    """config.json in the settings dir: atomic writes (tmp + os.replace),
+    0600."""
 
     def __init__(self, path):
         self.path = path

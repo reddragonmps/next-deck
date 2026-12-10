@@ -19,11 +19,12 @@ export const en = {
   "sync.watcherUnavailable": "Filesystem watcher unavailable on this system — manual and periodic sync still work.",
   "sync.failed": "Sync failed{pair} — see logs",
   "sync.gamePaused": "Sync paused — a game is running",
+  "sync.conflicts": "{count} file(s) changed on both the server and this device",
+  "sync.resolveConflicts": "Resolve conflicts",
 
   "notify.synced": "{pair} synced",
-  "notify.syncedLink": "{pair}/{rel} synced",
   "notify.failed": "{pair}: sync failed — see logs",
-  "notify.failedLink": "{pair}/{rel}: sync failed — see logs",
+  "notify.conflicts": "{count} file(s) changed on both sides — choose which to keep",
 
   "folders.emptyList": "No folders yet — add one below.",
   "folders.newName": "New folder name",
@@ -45,6 +46,7 @@ export const en = {
   "config.watchChanges": "Sync on directory change",
   "config.followSymlinks": "Follow symlinks",
   "config.syncOnBoot": "Sync on boot",
+  "config.syncOnWake": "Sync on device wake",
   "config.pauseOnGame": "Pause sync during gameplay",
   "config.save": "Save",
   "config.saved": "Configuration saved",
@@ -52,6 +54,12 @@ export const en = {
 
   "logs.title": "Logs",
   "logs.empty": "(no log lines yet)",
+
+  "conflicts.title": "Conflicted files",
+  "conflicts.intro": "These files changed on the server and on this device. The server version took the filename; the local version was kept as a conflicted copy. Choose which version to keep — keeping local uploads it on the next sync, keeping the server discards the local copy.",
+  "conflicts.keepLocal": "Keep local",
+  "conflicts.keepCloud": "Keep cloud",
+  "conflicts.empty": "(no conflicts)",
 } as const;
 
 export type TranslationKey = keyof typeof en;

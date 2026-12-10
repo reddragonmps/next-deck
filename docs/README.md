@@ -10,9 +10,10 @@ for the runtime model and data flow, then read the component docs for detail.
 | [plugin-entry.md](components/plugin-entry.md) | `main.py` | Plugin lifecycle, RPC surface, component wiring |
 | [config.md](components/config.md) | `backend/config.py` | Validation + atomic persistence of config.json |
 | [sync-engine.md](components/sync-engine.md) | `backend/engine.py` | nextcloudcmd runner, scopes, etag gate, echo model |
+| [conflicts.md](components/conflicts.md) | `backend/conflicts.py` | Both-sides changes: detection + keep-local / keep-cloud resolution |
 | [watcher.md](components/watcher.md) | `backend/watcher.py` | Recursive inotify watch tree, event-to-scope routing |
 | [inotify-linux.md](components/inotify-linux.md) | `backend/inotify_linux.py` | inotify(7) binding via ctypes |
-| [scheduler.md](components/scheduler.md) | `backend/scheduler.py` | Periodic sync as a single CLOCK_BOOTTIME timerfd |
+| [scheduler.md](components/scheduler.md) | `backend/scheduler.py` | CLOCK_BOOTTIME timerfds: periodic sync + sync-on-wake detection |
 | [network.md](components/network.md) | `backend/network.py` | Network-availability gate (default-route check) |
 | [nextcloudcmd.md](components/nextcloudcmd.md) | `backend/nextcloudcmd.py` | Binary resolution + run constants |
 | [symlinks.md](components/symlinks.md) | `backend/symlinks.py` | Directory-symlink sync runs + MKCOL ensure |

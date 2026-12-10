@@ -4,55 +4,48 @@ import copy
 import os
 import signal
 import time
+from typing import NamedTuple
 
-from backend import network, symlinks, webdav
+from backend import conflicts, in_executor, network, symlinks, webdav
 from backend.nextcloudcmd import NICE, SYNC_TIMEOUT_S, now_iso, resolve
+
+
+class RunResult(NamedTuple):
+    """One scope's outcome: ok, nextcloudcmd runs executed, runs failed."""
+
+    ok: bool
+    runs: int
+    failed: int
+
+
+def _sync_argv(binary, filesystem, remote_path, source, url):
+    """The nextcloudcmd argv for one run. On the flatpak route the
+    --filesystem grant goes before the app id (index 3)."""
+    argv = list(binary)
+    if argv and argv[0].endswith("flatpak"):
+        argv.insert(3, "--filesystem={}".format(filesystem))
+    return argv + ["--non-interactive", "--silent",
+                   "--path", remote_path, source, url]
 
 
 class SyncEngine:
     """Runs nextcloudcmd one pair at a time; the worker is the single-flight.
 
-    Scopes: a pair name (whole pair: tree + — on manual, boot and periodic
-    requests — every directory symlink) or a ("link", pair, rel) tuple
-    (only that symlink's target). The watcher routes changes inside a link
-    target to the link scope, so a save in a linked folder syncs just that
-    link; a watcher-driven pair scope syncs the tree only. Several dirty
-    links of one pair arriving in the same batch fan out concurrently;
-    a lone link scope runs alone.
-
-    Every batch is gated on network availability: with no network the
-    pending scopes are deferred, not run — the route listener
-    (backend/network.py) retries them the moment the default route is
-    back, as does the next request. While the pause-sync-on-game toggle
-    is on and the frontend reports a running game, the scopes are
-    deferred the same way; the game-exit push resumes them at once.
-
-    request() snapshots pair rows and hands the pending scopes to
-    maybe_run(), the single worker start point: no queue, no lock, no
-    wakeup event. Re-entrancy uses the echo
-    model: scopes matching the run in flight get exactly one re-check after
-    the batch, and that re-check's own echoes are ignored, so it can never
-    loop. The child runs in its own session and is killed via os.killpg
-    (SIGTERM -> 10 s -> SIGKILL): on the flatpak route that stops bwrap and
-    the client too, so no sync survives a plugin unload.
-
-    Full requests gate on etag probes before spending runs: the cloud
-    root's etag (propagated upward by Nextcloud from everything under the
-    pair) plus each link's cloud-folder etag, against baselines taken at
-    the last sync, plus the watcher's dirty marks for the local side. An
-    unchanged scope on both sides is skipped; every decided link run
-    starts concurrently — the server queues what it cannot process at
-    once.
+    Scopes are pair names or ("link", pair, rel) tuples; every trigger
+    follows the same pipeline — network, etag probe, sync only what
+    changed — with both-sides conflicts detected after every run. The
+    child runs in its own session and is killed via os.killpg on
+    timeout/unload, so no sync survives a plugin unload. Full design:
+    docs/components/sync-engine.md.
     """
 
     DEBOUNCE_S = 5.0
 
-    def __init__(self, plugin, binary=None):
+    def __init__(self, plugin):
         self._plugin = plugin
-        self.binary = list(binary) if binary is not None else resolve()
-        self._binary_injected = binary is not None
+        self.binary = resolve()
         self.pending = {}
-        self.dirty = set()
+        self._settling = set()
         self.echo = set()
         self.echo_guard = set()
         self._echo_group = set()
@@ -67,8 +60,11 @@ class SyncEngine:
         self._ensured_segments = set()
         self._root_etags = {}
         self._link_etags = {}
-        self._pair_dirty = set()
-        self._link_dirty = set()
+        self._root_warn_etags = {}
+        self._link_warn_etags = {}
+        self._dirty = set()
+        self._conflicts = {}
+        self._cycle_notify = {}
         self._loop = None
 
     async def start(self):
@@ -90,7 +86,7 @@ class SyncEngine:
         self._game_paused = False
         self._game_frontend = False
         self.pending.clear()
-        self.dirty.clear()
+        self._settling.clear()
         self.echo.clear()
         self.echo_guard.clear()
         self._echo_group.clear()
@@ -116,8 +112,6 @@ class SyncEngine:
 
     def reprobe(self):
         """Re-resolve the binary (called from save_config)."""
-        if self._binary_injected:
-            return
         new = resolve()
         if new != self.binary:
             self.binary = new
@@ -130,13 +124,16 @@ class SyncEngine:
         self._ensured_segments.clear()
 
     def invalidate_sync_state(self):
-        """Drop every etag baseline and dirty mark: a config or pair change
-        may move the cloud paths these describe, and a stale baseline would
-        skip a sync that is now needed."""
+        """Drop every etag baseline, warning reference and dirty mark: a
+        config or pair change may move the cloud paths these describe, and a
+        stale baseline would skip a sync that is now needed. Conflict files
+        are real files on disk — the registry describing them survives a
+        config change."""
         self._root_etags.clear()
         self._link_etags.clear()
-        self._pair_dirty.clear()
-        self._link_dirty.clear()
+        self._root_warn_etags.clear()
+        self._link_warn_etags.clear()
+        self._dirty.clear()
 
     def _forget_remote(self, remote_path):
         """Drop every segment of ``remote_path`` from the ensure-cache: a
@@ -145,24 +142,10 @@ class SyncEngine:
             self._ensured_segments.discard(dav)
 
     def request(self, scopes, link_runs=True):
-        """Queue syncs; start the worker when none runs.
-
-        ``scopes`` mixes pair names and ("link", pair, rel) tuples. A link
-        scope always syncs its own link — that is how a change inside a
-        link target reaches the cloud without a full pair sync. ``link_runs``
-        decides whether PAIR scopes include directory-symlink runs: manual,
-        boot and periodic requests (the default) sync the links too;
-        watcher-driven requests settle as tree-only pair syncs.
-
-        A full pair scope subsumes that pair's link scopes: adding one drops
-        the pending link scopes for the pair, and a link scope arriving while
-        the pair is pending as a full scope is a no-op. A tree-only pair
-        scope does not subsume them — the pair run will not touch the links
-        — so link scopes queue beside it, and a full request for a pair
-        already queued tree-only upgrades it. The pair row is snapshotted
-        here (config at request time) so a save landing mid-run cannot
-        rewrite the argv of a run that started. Scopes whose pair is gone
-        are dropped — a pair removed mid-flight is simply not synced.
+        """Queue syncs; start the worker when none runs. ``scopes`` mixes
+        pair names and ("link", pair, rel) tuples; ``link_runs`` decides
+        whether pair scopes include their symlink runs. Scope subsumption,
+        row snapshotting and drop rules: sync-engine.md.
         """
         known = {p["name"]: p for p in self._plugin.config["pairs"]}
         for scope in set(scopes):
@@ -265,30 +248,27 @@ class SyncEngine:
     def on_fs_change(self, scopes):
         """Watcher routing: scopes matching a run in flight — the active
         scope or any scope of the concurrent link group — are echoes, the
-        rest are dirty and settle through one shared timer. Non-echo link
-        scopes also mark their symlink dirty, and non-echo pair scopes mark
-        their pair — the etag gate may skip a scope only while nothing was
-        seen on the local side since its last sync."""
+        rest are dirty and settle through one shared timer. Non-echo scopes
+        also mark their scope dirty, so the etag gate may skip a scope only
+        while nothing was seen on the local side since its last sync."""
         for scope in scopes:
             if self._is_echo(scope):
                 if scope not in self.echo_guard:
                     self.echo.add(scope)
             else:
-                self.dirty.add(scope)
-                if isinstance(scope, tuple):
-                    self._link_dirty.add(scope)
-                else:
-                    self._pair_dirty.add(scope)
-        if self.dirty and self._settle is None:
+                self._settling.add(scope)
+                self._dirty.add(scope)
+        if self._settling and self._settle is None:
             self._settle = self._loop.call_later(self.DEBOUNCE_S, self._settled)
 
     def _settled(self):
         self._settle = None
-        batch, self.dirty = self.dirty, set()
+        batch, self._settling = self._settling, set()
         self.request(batch, link_runs=False)
 
     async def _work(self):
         failed = False
+        self._cycle_notify = {}
         try:
             while self.pending:
                 if not network.available():
@@ -317,26 +297,29 @@ class SyncEngine:
                     self.active = scope
                     self._set_status("syncing")
                     if isinstance(scope, tuple):
-                        ok, runs, n_failed = await self._run_link(
+                        result = await self._run_link(
                             scope[1], scope[2], batch.get(scope))
-                        pair_name, rel = scope[1], scope[2]
+                        pair_name = scope[1]
                     else:
-                        ok, runs, n_failed = await self._run_pair(
+                        result = await self._run_pair(
                             scope, batch.get(scope),
                             link_runs=scope not in self._tree_only)
-                        pair_name, rel = scope, None
+                        pair_name = scope
                     self._drain_watcher()
-                    self._record_run(ok, runs, n_failed, pair_name, rel)
-                    failed = failed or not ok
+                    self._record_run(result, pair_name)
+                    failed = failed or not result.ok
                 for scope in self.echo:
                     if scope not in self.pending:
                         if isinstance(scope, str):
                             self._tree_only.add(scope)
                         self.pending[scope] = None
                 self.echo_guard, self.echo = self.echo, set()
+            self._flush_notify()
             self._set_status("error" if failed else "idle")
-        except asyncio.CancelledError:
-            raise
+        except Exception as exc:
+            self._plugin.log_buffer.log(
+                "sync worker crashed: {!r}".format(exc), host="warning")
+            self._set_status("error")
         finally:
             self.running = False
             self.active = None
@@ -375,7 +358,7 @@ class SyncEngine:
 
     async def _run_pair(self, pair_name, row=None, link_runs=True):
         """Sync one pair: the whole tree plus — on a full request — one run
-        per directory symlink; (ok, runs, failed).
+        per directory symlink; a RunResult.
 
         ``row`` is the request-time snapshot (None = look the row up now, as
         echo re-checks do). A pair removed from the config is skipped, not
@@ -384,26 +367,19 @@ class SyncEngine:
         only: symlinks sync when their own target changed — a link scope —
         or on the next full request.
 
-        A full request gates on etag probes before spending any run. The
-        cloud root's etag proves the whole remote side (Nextcloud
-        propagates folder etags upward), each link's cloud-folder etag
-        proves its own; the dirty sets prove nothing was seen locally since
-        the last sync. Only a scope that changed on either side runs.
-
-        The tree run and the link runs overlap — they touch different
-        local directories and sibling cloud paths — so the tree no longer
-        delays the links, and a failed tree run does not skip them: each
-        side reports its own result. A link run whose gate probe already
-        succeeded skips its MKCOL ensure phase (the probe proves the
-        cloud folder exists).
+        Every request probes the cloud root first: a full request gates on
+        the probe, a watcher-driven run (dirty by definition) always runs —
+        the probe only feeds the both-sides warning (sync-engine.md). The
+        tree run and the link runs overlap and report independently; a link
+        run whose gate probe already succeeded skips its MKCOL ensure.
         """
         cfg = self._plugin.config
         log = self._plugin.log_buffer
         pair = self._pair_row(pair_name, row)
         if pair is None:
-            return True, 0, 0
+            return RunResult(True, 0, 0)
         if self._no_binary(pair_name):
-            return False, 0, 1
+            return RunResult(False, 0, 1)
 
         dir_links = []
         if link_runs and cfg["follow_symlinks"]:
@@ -416,36 +392,56 @@ class SyncEngine:
                 log.log("symlink {!r}: broken link (target missing); skipped"
                         .format(rel), pair=pair_name, host="warning")
 
-        run_tree, root_etag, to_run = True, None, []
-        if link_runs:
-            covering = self._covers()
-            root_etag, root_err = await self._probe(cfg, pair["remote_path"])
-            root_base = self._root_etags.get(pair_name)
-            scanned = {rel for rel, _target in dir_links}
-            tree_quiet = (covering and root_base is not None
-                          and root_err is None and root_etag == root_base
-                          and pair_name not in self._pair_dirty)
-            links_quiet = not any(s[1] == pair_name and s[2] in scanned
-                                  for s in self._link_dirty)
-            if tree_quiet and links_quiet:
-                log.log("pair {!r}: nothing changed locally or on the server "
-                        "since the last sync; skipped".format(pair_name),
-                        pair=pair_name)
-                return True, 0, 0
-            run_tree = not tree_quiet
-            if dir_links:
+        root_etag, root_err = await self._probe(cfg, pair["remote_path"])
+        root_base = self._root_etags.get(pair_name)
+        root_cloud_quiet = (root_base is not None and root_err is None
+                            and root_etag == root_base)
+        warn_ref = self._root_warn_etags.get(pair_name)
+        both_sides = (warn_ref is not None and root_err is None
+                      and root_etag != warn_ref
+                      and pair_name in self._dirty)
+
+        if both_sides:
+            log.log("pair {!r}: changed on the server and locally since the "
+                    "last sync; the sync may create conflicted copies"
+                    .format(pair_name), host="warning")
+
+        if not link_runs:
+            ok = await self._tree_run(cfg, pair_name, pair, None)
+            return RunResult(ok, 1, 0 if ok else 1)
+
+        covering = self._covers()
+        scanned = {rel for rel, _target in dir_links}
+        tree_quiet = (covering and root_cloud_quiet
+                      and pair_name not in self._dirty)
+        links_quiet = not any(("link", pair_name, rel) in self._dirty
+                              for rel in scanned)
+        if tree_quiet and links_quiet:
+            log.log("pair {!r}: nothing changed locally or on the server "
+                    "since the last sync; skipped".format(pair_name),
+                    pair=pair_name)
+            return RunResult(True, 0, 0)
+        run_tree = not tree_quiet
+        to_run = []
+        if dir_links:
+            probed = not root_cloud_quiet
+            if probed:
                 probes = await asyncio.gather(*(
-                    self._probe(cfg, symlinks.remote_join(pair["remote_path"], rel))
+                    self._probe(cfg, symlinks.remote_join(
+                        pair["remote_path"], rel))
                     for rel, _target in dir_links))
-                for (rel, target), (etag, err) in zip(dir_links, probes):
-                    base = self._link_etags.get((pair_name, rel))
-                    if ((pair_name, rel) in self._link_dirty or base is None
-                            or err is not None or etag != base or not covering):
-                        to_run.append((rel, target, etag,
-                                       err is None and etag is not None))
-                    else:
-                        log.log("symlink {!r}: unchanged since the last sync; "
-                                "skipped".format(rel), pair=pair_name)
+            else:
+                probes = [(None, None)] * len(dir_links)
+            for (rel, target), (etag, err) in zip(dir_links, probes):
+                base = self._link_etags.get((pair_name, rel))
+                if (("link", pair_name, rel) in self._dirty or not covering
+                        or base is None
+                        or (probed and (err is not None or etag != base))):
+                    to_run.append((rel, target, etag,
+                                   err is None and etag is not None))
+                else:
+                    log.log("symlink {!r}: unchanged since the last sync; "
+                            "skipped".format(rel), pair=pair_name)
 
         tasks = []
         if run_tree:
@@ -454,38 +450,56 @@ class SyncEngine:
             tasks.append(self._run_link_runs(cfg, log, pair_name,
                                              to_run, pair))
         outcomes = await asyncio.gather(*tasks) if tasks else []
-        tree_ok = outcomes[0] if run_tree else True
-        results = outcomes[1] if to_run else None
+        i = 0
+        tree_ok = True
+        if run_tree:
+            tree_ok = outcomes[i]
+            i += 1
+        results = outcomes[i] if to_run else None
         runs = (1 if run_tree else 0) + (len(results) if results else 0)
         n_failed = sum(1 for link_ok in (results or []) if not link_ok)
-        return (tree_ok and n_failed == 0), runs, n_failed
+        return RunResult(tree_ok and n_failed == 0, runs, n_failed)
 
     async def _tree_run(self, cfg, pair_name, pair, root_etag):
         """One tree run with its etag bookkeeping; True on success.
 
         A failure drops the root baseline and keeps the pair dirty, so the
-        next full request retries the tree.
+        next full request retries the tree. A watcher-driven run records no
+        baseline (root_etag None) — the next full request re-decides with
+        probes (the afterglow), which is what keeps the early skip drift-safe.
+        Every successful run re-records the both-sides warning reference
+        with a post-run probe (sync-engine.md).
         """
         ok = await self._spawn_sync(cfg, pair_name,
                                     pair["local"], pair["remote_path"],
                                     pair["local"])
         if not ok:
             self._root_etags.pop(pair_name, None)
+            self._root_warn_etags.pop(pair_name, None)
             return False
-        self._pair_dirty.discard(pair_name)
-        if root_etag is not None:
-            self._root_etags[pair_name] = root_etag
-        else:
-            self._root_etags.pop(pair_name, None)
+        self._dirty.discard(pair_name)
+        self._root_etags[pair_name] = root_etag
+        await self._record_warn_ref(self._root_warn_etags, pair_name, cfg,
+                                    pair["remote_path"])
+        self._detect_conflicts(pair_name, None, pair["local"])
         return True
 
+    async def _record_warn_ref(self, store, key, cfg, dav_path):
+        """Post-run probe of one scope's cloud folder: the server state
+        AFTER the run is the both-sides warning's reference — warning-only,
+        the skip decisions never read it (sync-engine.md). A failed or
+        empty probe drops the reference: without one the warning stays
+        quiet instead of guessing."""
+        etag, err = await self._probe(cfg, dav_path)
+        if err is None and etag is not None:
+            store[key] = etag
+        else:
+            store.pop(key, None)
+
     async def _probe(self, cfg, dav_path):
-        """(etag, err) of one cloud folder. Runs in the loop's default
-        executor: urllib blocks and the event loop must not."""
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, webdav.webdav_etag, cfg["url"], cfg["user"], cfg["password"],
-            dav_path)
+        """(etag, err) of one cloud folder."""
+        return await in_executor(webdav.webdav_etag, cfg["url"], cfg["user"],
+                                 cfg["password"], dav_path)
 
     def _covers(self):
         """The watcher proves the local side while its watch tree is armed,
@@ -509,13 +523,13 @@ class SyncEngine:
             return None
         pair = row if row is not None else current
         if not pair["local"]:
-            log.log("skipping sync of {!r}: no local directory set yet".format(
-                pair_name), pair=pair_name)
+            log.log("skipping sync of {!r}: no local directory set yet"
+                    .format(pair_name), pair=pair_name)
             return None
         return pair
 
     def _no_binary(self, pair_name):
-        """Log the missing binary once; True when sync cannot run."""
+        """True when sync cannot run; logs the missing binary each attempt."""
         if self.binary is not None:
             return False
         self._plugin.log_buffer.log(
@@ -528,25 +542,28 @@ class SyncEngine:
         client startup and server round trips that overlap well, and the
         server queues whatever it cannot process at once (measured: it
         degrades gracefully, zero errors even at 16 concurrent requests).
-        On success a run records its probed etag as the new baseline and
-        drops its dirty mark; a failed run drops the baseline so the next
-        full request retries it. ``to_run`` entries are
-        ``(rel, target, etag, known_exists)`` — a gate probe that
+        On success a run records its probed etag as the new baseline (a run
+        decided without a probe records none — the next full request
+        re-decides) and drops its dirty mark; a failed run drops the
+        baseline so the next full request retries it. ``to_run`` entries
+        are ``(rel, target, etag, known_exists)`` — a gate probe that
         succeeded already proved the cloud folder exists, so that run
         skips its MKCOL ensure phase.
         """
         async def one(rel, target, etag, known_exists):
             ok = await self._sync_link(cfg, log, pair_name, rel, target, pair,
                                        known_exists=known_exists)
-            key = (pair_name, rel)
-            if ok:
-                if etag is not None:
-                    self._link_etags[key] = etag
-                else:
-                    self._link_etags.pop(key, None)
-                self._link_dirty.discard(key)
+            if not ok or etag is None:
+                self._link_etags.pop((pair_name, rel), None)
             else:
-                self._link_etags.pop(key, None)
+                self._link_etags[(pair_name, rel)] = etag
+            if ok:
+                self._dirty.discard(("link", pair_name, rel))
+                await self._record_warn_ref(
+                    self._link_warn_etags, (pair_name, rel), cfg,
+                    symlinks.remote_join(pair["remote_path"], rel))
+            else:
+                self._link_warn_etags.pop((pair_name, rel), None)
             return ok
 
         return await asyncio.gather(*(one(rel, target, etag, known_exists)
@@ -555,28 +572,48 @@ class SyncEngine:
 
     async def _run_link(self, pair_name, rel, row=None):
         """Sync ONE directory symlink: the link's real target to the matching
-        cloud subfolder. (ok, runs, failed) — a link that is gone, or the
-        toggle is off, is (True, 0, 0): nothing to sync."""
+        cloud subfolder. A RunResult — a link that is gone, or the toggle is
+        off, is RunResult(True, 0, 0): nothing to sync.
+
+        Like every scope this probes the link's cloud folder first; the
+        scope is dirty by definition, so the probe only feeds the both-sides
+        warning — which reads the post-run warning reference, not the skip
+        baseline. A real conflict is auto-resolved by the client and left as
+        a "(conflicted copy ...)" file, which the post-run scan turns into
+        a keep-local / keep-cloud choice.
+        """
         cfg = self._plugin.config
         log = self._plugin.log_buffer
         pair = self._pair_row(pair_name, row)
         if pair is None:
-            return True, 0, 0
+            return RunResult(True, 0, 0)
         if not cfg["follow_symlinks"]:
-            return True, 0, 0
+            return RunResult(True, 0, 0)
         if self._no_binary(pair_name):
-            return False, 0, 1
+            return RunResult(False, 0, 1)
         link = os.path.join(pair["local"], rel)
         if not os.path.islink(link) or not os.path.isdir(link):
             log.log("symlink {!r}: link vanished or changed; skipped".format(rel),
                     pair=pair_name, host="warning")
-            self._link_dirty.discard((pair_name, rel))
-            return True, 0, 0
+            self._dirty.discard(("link", pair_name, rel))
+            self._link_warn_etags.pop((pair_name, rel), None)
+            return RunResult(True, 0, 0)
         target = os.path.realpath(link)
+        sub_remote = symlinks.remote_join(pair["remote_path"], rel)
+        etag, err = await self._probe(cfg, sub_remote)
+        warn_ref = self._link_warn_etags.get((pair_name, rel))
+        if warn_ref is not None and err is None and etag != warn_ref:
+            log.log("symlink {!r}: changed on the server and locally since "
+                    "the last sync; the sync may create conflicted copies"
+                    .format(rel), host="warning")
         ok = await self._sync_link(cfg, log, pair_name, rel, target, pair)
         if ok:
-            self._link_dirty.discard((pair_name, rel))
-        return ok, 1, (0 if ok else 1)
+            self._dirty.discard(("link", pair_name, rel))
+            await self._record_warn_ref(self._link_warn_etags,
+                                        (pair_name, rel), cfg, sub_remote)
+        else:
+            self._link_warn_etags.pop((pair_name, rel), None)
+        return RunResult(ok, 1, 0 if ok else 1)
 
     async def _run_link_batch(self, group, batch):
         """Run a group of same-pair link scopes CONCURRENTLY — the fan-out
@@ -586,8 +623,9 @@ class SyncEngine:
         process at once. ``_echo_group`` covers every scope of the group
         until the post-gather drain, so each run's own writes — a remote
         change pulled into any target, say — route to the echo set instead
-        of dirtying a re-sync. Each scope still notifies on its own;
-        returns True when every run in the group succeeded."""
+        of dirtying a re-sync. The group's results feed the pair's one
+        cycle notification (``_flush_notify``); returns True when every
+        run in the group succeeded."""
         self.active = group[0]
         self._echo_group = set(group)
         self._set_status("syncing")
@@ -599,9 +637,9 @@ class SyncEngine:
         finally:
             self._echo_group = set()
         all_ok = True
-        for (ok, runs, n_failed), scope in zip(results, group):
-            self._record_run(ok, runs, n_failed, scope[1], scope[2])
-            all_ok = all_ok and ok
+        for result, scope in zip(results, group):
+            self._record_run(result, scope[1])
+            all_ok = all_ok and result.ok
         return all_ok
 
     def _drain_watcher(self):
@@ -614,14 +652,104 @@ class SyncEngine:
             if touched:
                 self._plugin.on_fs_change(touched)
 
-    def _record_run(self, ok, runs, n_failed, pair_name, rel):
+    def _record_run(self, result, pair_name):
         """Bookkeeping for one completed scope: stamp a successful run's
-        timestamp, toast the frontend when anything actually ran."""
-        if ok:
+        timestamp and aggregate the pair's failed runs — the cycle's
+        notification is one per pair (``_flush_notify``), not per scope."""
+        if result.ok:
             self._plugin.status["last_sync_at"] = now_iso()
-        if runs or n_failed:
+        if result.runs or result.failed:
+            self._cycle_notify[pair_name] = (
+                self._cycle_notify.get(pair_name, 0) + result.failed)
+
+    def _flush_notify(self):
+        """Push ONE frontend notification per pair that ran this cycle: a
+        pair's tree and link scopes aggregate into a single toast (ok
+        False when any of the pair's runs failed). Skipped scopes never
+        reach the accumulator, so they notify nothing."""
+        for pair_name in sorted(self._cycle_notify):
             self._plugin.notify_synced(
-                {"pair": pair_name, "rel": rel, "ok": ok})
+                {"pair": pair_name, "ok": self._cycle_notify[pair_name] == 0})
+        self._cycle_notify = {}
+
+    def _detect_conflicts(self, pair_name, rel, root):
+        """Scan a finished run's source tree for the conflicted copies the
+        client left behind and register the new ones; the frontend is
+        notified once per detection batch (the payload count is the total
+        pending). Unresolved conflicts are re-detected by later runs of
+        the scope."""
+        found = conflicts.scan_conflicts(root)
+        if not found:
+            return
+        new = 0
+        for path in found:
+            key = (pair_name, rel, path)
+            if key not in self._conflicts:
+                self._conflicts[key] = root
+                new += 1
+        if not new:
+            return
+        where = ("symlink {!r}".format(rel) if rel is not None
+                 else "pair {!r}".format(pair_name))
+        self._plugin.log_buffer.log(
+            "{}: {} conflicted file(s) — changed on the server and locally; "
+            "choose keep-local or keep-cloud".format(where, new),
+            host="warning")
+        self._update_conflict_status()
+        self._plugin.notify_conflicts({"count": len(self._conflicts)})
+
+    def _update_conflict_status(self):
+        self._plugin.status["conflicts"] = [
+            {"pair": p, "rel": r, "path": path}
+            for (p, r, path) in sorted(self._conflicts)]
+        self._plugin.emit_status()
+
+    def resolve_conflicts(self, decisions):
+        """Apply keep-local / keep-cloud decisions; (resolved, failed)
+        lists of {pair, rel, path}. Keep-cloud deletes the conflicted copy
+        (the server version already occupies the original name); keep-local
+        renames it back over the downloaded version and requests the scope
+        so the next run uploads the local version. An unknown decision is
+        ignored (the conflict was already resolved or never detected); a
+        copy that vanished from disk (deleted outside the dialog) is
+        dropped and reported resolved — there is nothing left to keep or
+        discard, and the entry could never clear otherwise."""
+        resolved, failed, resync = [], [], []
+        for decision in decisions:
+            pair_name = decision["pair"]
+            rel = decision["rel"]
+            path = decision["path"]
+            keep = decision["keep"]
+            key = (pair_name, rel, path)
+            root = self._conflicts.pop(key, None)
+            if root is None:
+                continue
+            if not os.path.exists(os.path.join(root, path)):
+                self._plugin.log_buffer.log(
+                    "conflict {!r} no longer exists; dropped".format(path),
+                    pair=pair_name)
+                resolved.append({"pair": pair_name, "rel": rel, "path": path})
+                continue
+            ok, err = conflicts.resolve(root, path, keep)
+            if not ok:
+                self._conflicts[key] = root
+                failed.append({"pair": pair_name, "rel": rel, "path": path,
+                               "error": err})
+                self._plugin.log_buffer.log(
+                    "conflict {!r} could not be resolved: {}".format(path, err),
+                    pair=pair_name, host="warning")
+                continue
+            resolved.append({"pair": pair_name, "rel": rel, "path": path})
+            self._plugin.log_buffer.log(
+                "conflict {!r}: keeping the {} version".format(path, keep),
+                pair=pair_name)
+            if keep == "local":
+                resync.append(pair_name if rel is None
+                              else ("link", pair_name, rel))
+        self._update_conflict_status()
+        if resync:
+            self.request(resync)
+        return resolved, failed
 
     async def _sync_link(self, cfg, log, pair_name, rel, target, pair,
                          known_exists=False):
@@ -643,37 +771,35 @@ class SyncEngine:
         ok = await self._spawn_sync(cfg, pair_name, target, sub_remote, target)
         if not ok:
             self._forget_remote(sub_remote)
+            return False
+        self._detect_conflicts(pair_name, rel, target)
         return ok
 
     async def _ensure_remote_dirs(self, cfg, remote_path):
         """MKCOL the segments of a remote path not yet ensured this session;
-        (ok, error). Runs in the loop's default executor: urllib blocks and
-        the event loop must not."""
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, symlinks.ensure_remote_dirs_sync,
-                                          cfg, remote_path,
-                                          self._ensured_segments)
+        (ok, error)."""
+        return await in_executor(symlinks.ensure_remote_dirs_sync, cfg,
+                                 remote_path, self._ensured_segments)
 
     async def _spawn_sync(self, cfg, pair_name, source, remote_path, filesystem):
         """One nextcloudcmd run: spawn, pump output, wait, kill on timeout.
 
         ``source`` is the directory to sync — always a real path, never a
         symlink (the client does not follow links). Returns True on exit 0.
-        The single create_subprocess_exec call site.
+        The single create_subprocess_exec call site. Conflicted copies are
+        kept local (the client's own exclude rule) so the engine's
+        detection + the user's keep-local / keep-cloud choice own them;
+        they are never uploaded as extra server versions.
         """
         if self.binary is None:
             return False
         log = self._plugin.log_buffer
-        argv = list(self.binary)
-        if argv and argv[0].endswith("flatpak"):
-            argv.insert(3, "--filesystem={}".format(filesystem))
-        argv += ["--non-interactive", "--silent",
-                 "--path", remote_path,
-                 source,
-                 cfg["url"]]
+        argv = _sync_argv(self.binary, filesystem, remote_path, source,
+                          cfg["url"])
         env = os.environ.copy()
         env["NC_USER"] = cfg["user"]
         env["NC_PASSWORD"] = cfg["password"]
+        env["OWNCLOUD_UPLOAD_CONFLICT_FILES"] = "0"
 
         t0 = time.monotonic()
         try:

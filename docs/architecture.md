@@ -2,9 +2,9 @@
 
 Next Deck is a Decky plugin that syncs local folders with a Nextcloud server
 using `nextcloudcmd` (the Nextcloud desktop client's CLI). Syncs are manual,
-at boot (plugin load), periodic, or driven by filesystem changes (inotify) —
-and they only run when the network is available and no game is running (the
-pause toggle, on by default).
+at boot (plugin load), on device wake (resume from suspend), periodic, or
+driven by filesystem changes (inotify) — and they only run when the network
+is available and no game is running (the pause toggle, on by default).
 
 ## Runtime model
 
@@ -27,7 +27,8 @@ Two halves, one plugin:
   ends or the plugin unloads.
 
 The two halves talk over decky's RPC (`callable` in `src/backend.ts`) and
-events (`nextdeck/status`, `nextdeck/logs_updated`).
+events (`nextdeck/status`, `nextdeck/synced`, `nextdeck/conflicts`,
+`nextdeck/logs_updated`).
 
 ## Data flow
 
@@ -38,12 +39,15 @@ events (`nextdeck/status`, `nextdeck/logs_updated`).
  sync_now()     ───────────────▶  engine.request(all complete pairs)
  update_pair()  ───────────────▶  config save + watcher rebuild
  browse_remote()───────────────▶  PROPFIND depth 1 (executor thread)
+ get_conflicts()────────────────▶  pending conflicted files
+ resolve_conflicts()───────────▶  keep-local / keep-cloud + re-sync
                                  plugin load ──▶ engine.request(...) (boot sync)
                                  scheduler timer ──▶ engine.request(...)
+                                 wake timer ──▶ engine.request(...) (resume)
                                  set_game_running RPC ◀── Steam lifetime events
                                  inotify fd ──▶ scopes ──▶ engine
  dist/index.js ◀───────────────  nextdeck/status, nextdeck/synced,
-                                 nextdeck/logs_updated
+                                 nextdeck/conflicts, nextdeck/logs_updated
 ```
 
 ### Sync pipeline
@@ -65,26 +69,35 @@ events (`nextdeck/status`, `nextdeck/logs_updated`).
    scopes are deferred: logged, kept pending, and run later — by the next
    request (watcher event, periodic tick, Sync Now) or by the game-exit
    push, which runs the catch-up at once.
-4. The worker runs scopes in config order. A full pair scope
-   gates first on etag probes — the cloud root's etag (propagated upward by
-   Nextcloud from everything under the pair) plus, only when the root moved,
-   each symlink's cloud-folder etag — against baselines from the last sync
-   and the watcher's dirty marks; scopes unchanged on both sides are
-   skipped. What survives runs: `nextcloudcmd` once for the whole tree
-   and the decided directory symlinks (the client ignores symlinks; see
-   symlinks.md), all at once — the tree no longer gates the links — the
-   server queues what it cannot process
-   concurrently. A watcher-driven pair scope
-   is change-triggered and ungated; a link scope runs only that link's
-   target. Several dirty links of one pair in the same watcher batch fan
-   out concurrently (a link group); a lone link scope runs alone.
+4. The worker runs scopes in config order. Every scope probes the cloud
+   root first — the pair root's etag (propagated upward by Nextcloud from
+   everything under the pair) against the baseline from the last sync. A
+   full pair scope gates on the probe: the tree runs only when it moved
+   (or the pair is dirty / uncovered), and each symlink's cloud folder is
+   probed only when the root moved — quiet links are decided on their
+   dirty mark and baseline alone. A watcher-driven scope is dirty by
+   definition and always runs; its probe only feeds the both-sides check
+   (cloud moved + locally dirty → the sync may create conflicted copies,
+   warned). Scopes unchanged on both sides are skipped. What survives
+   runs: `nextcloudcmd` once for the whole tree and the decided directory
+   symlinks (the client ignores symlinks; see symlinks.md), all at once —
+   the server queues what it cannot process concurrently. Several dirty
+   links of one pair in the same watcher batch fan out concurrently (a
+   link group); a lone link scope runs alone.
 5. Each run is one `nextcloudcmd` subprocess from a single call site, with
    credentials in the environment, output pumped into the log ring, a 6 h
    timeout, and process-group kill escalation (SIGTERM → 10 s → SIGKILL).
-6. A finished scope pushes `nextdeck/synced` ({pair, rel, ok}) — the
-   frontend toasts every sync that happens.
-7. Status (`state`, `current_pair`, `queued`, `last_sync_at`, `watcher`,
-   `gaming`) is pushed to the frontend as an event after every change.
+6. After every successful run the source tree is scanned for the
+   conflicted copies the client leaves behind when a file changed on both
+   sides; new ones update `status.conflicts` and raise
+   `nextdeck/conflicts` — the user chooses keep-local or keep-cloud per
+   file (conflicts.md).
+7. When the worker's queue empties, `nextdeck/synced` ({pair, ok}) is
+   pushed once per pair that ran this cycle — the frontend toasts one
+   notification per synced pair, not per scope.
+8. Status (`state`, `current_pair`, `queued`, `last_sync_at`, `watcher`,
+   `gaming`, `conflicts`) is pushed to the frontend as an event after
+   every change.
 
 ### Watch pipeline and the echo model
 
@@ -101,24 +114,28 @@ tuple. The engine must not re-sync what a sync itself wrote:
   An echoed pair scope re-checks tree-only — its links already ran, and
   link-target changes come back as their own link-scope echoes.
 
-Non-echo changes land in `dirty` and settle through one shared 5 s debounce
-timer before being requested.
+Non-echo changes land in `_settling` and settle through one shared 5 s debounce
+timer before being requested. The watcher drops contentless close-writes first
+(a per-path content hash tells "closed with unchanged bytes" from a real
+change), so a game session with unchanged saves costs no sync (watcher.md).
 
 ## Lifecycle
 
-Start order: engine → watcher → scheduler, then the boot sync (when enabled
-and the config is usable). Stop order is reversed. Unload kills any running
-sync process group first, so no `nextcloudcmd` (or flatpak bwrap) survives a
-plugin unload.
+Start order: engine → watcher → scheduler → wake detector → route
+listener, then the boot sync (when enabled and the config is usable). Stop
+order is reversed. Unload kills any running sync process group first, so no
+`nextcloudcmd` (or flatpak bwrap) survives a plugin unload.
 
 Periodic ticks are armed on `CLOCK_BOOTTIME` (a timerfd), so the schedule
 stays wall-clock accurate across suspend and a sync missed while asleep fires
-as one catch-up on resume (scheduler.md).
+as one catch-up on resume. The same clock arms the wake detector: a second
+timerfd compares the kernel's accumulated suspend time on every fire and
+requests a sync when the device resumed (scheduler.md).
 
 First-boot log lines (host log / Show Logs dialog), in order:
 `plugin loaded (uid=... user=...)` → `using nextcloudcmd argv: ...` →
 `inotify limits: ...` → `periodic sync: interval set to ...` →
-`sync on boot: ...` (when enabled).
+`sync on wake: ...` → `sync on boot: ...` (when enabled).
 
 ## Config
 

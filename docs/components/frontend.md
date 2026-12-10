@@ -9,7 +9,8 @@ which the loader mounts/unmounts itself. The loader renders a plugin's
 content only while it is the active plugin (`alwaysRender` keeps the
 active plugin's content mounted while the QAM popup is hidden, not across
 plugin switches), so the background listeners — game-session tracking
-(`lib/gameSessions.ts`) and the sync toast (`lib/notifications.ts`) — are
+(`lib/gameSessions.ts`), the sync toast (`lib/notifications.ts`) and the
+conflict toast (`lib/conflicts.ts`) — are
 started in the `definePlugin` callback and stopped in `onDismount`, not in
 `Content`.
 
@@ -42,8 +43,10 @@ syncing progress line (current pair + queued count), a persistent error
 note while
 `status.state === "error"` (the failure toast alone is transient), the
 watcher-unavailable warning (amber, `theme.warning` inline) when
-`status.watcher === "unavailable"`, and the game-paused note (same amber
-style) while `status.gaming`.
+`status.watcher === "unavailable"`, the game-paused note (same amber
+style) while `status.gaming`, and — while `status.conflicts` is non-empty
+— a further divider, the amber conflict count and a **Resolve conflicts**
+action row opening the ConflictModal.
 
 ### Folders.tsx
 
@@ -104,8 +107,29 @@ message toasts) then calls `saveConfig`, toasts `config.saved`.
 
 One `callable` per backend RPC, typed against `src/types.ts`
 (`StatePayload`, `ConfigPayload`, `Pair`, `Status`, `LogsPayload`,
-`BrowsePayload`). The password type exists only on the write side
+`BrowsePayload`, `ConflictListPayload`, `ResolveDecision`,
+`ResolvePayload`). The password type exists only on the write side
 (`ConfigPayload.password`); reads see `password_set`.
+
+## Conflict UI — `src/lib/conflicts.ts`, `src/components/ConflictModal.tsx`
+
+`startConflictNotifications()` listens for `nextdeck/conflicts` at plugin
+scope and toasts the pending count — same lifecycle rule as the sync
+toast. The persistent state is `status.conflicts` (every status snapshot
+carries it), so the Sync tab's note and button need no listener of their
+own.
+
+ConflictModal lists every pending conflict (`getConflicts`) — one line
+`pair[/rel]: path` — with two buttons per file: **Keep local** and
+**Keep cloud** (`resolveConflicts` with one decision). Each pair sits in
+a nested `SteamNavigation` scope whose `onMoveLeft`/`onMoveRight` swap
+focus between the two buttons — D-pad left/right navigates Keep local ↔
+Keep cloud while up/down keeps moving between conflicts (the Folders
+add-row pattern: Steam's nav swallows the arrows before the DOM sees
+them). A resolved file leaves the list optimistically; backend `failed`
+entries and RPC errors surface as an error line. The dialog re-pulls on
+every `nextdeck/conflicts` event, so a conflict detected while it is
+open appears without reopening. Empty list → `(no conflicts)`.
 
 ## Game session tracking — `src/lib/gameSessions.ts`
 
@@ -113,10 +137,18 @@ One `callable` per backend RPC, typed against `src/types.ts`
 (`window.SteamClient.GameSessions.RegisterForAppLifetimeNotifications` —
 the typed `SteamClient` global is declared by `@decky/ui`; the package
 root does not re-export the notification types, so the module declares
-its own minimal shapes) and counts running sessions per
-`unAppID:nInstanceID` — a counter, not a set, because non-Steam
-shortcuts report id `0`. On every running/not-running change it pushes
-the boolean via `setGameRunning`. The plugin entry starts it at import
+its own minimal shapes) and keeps one running-net counter, incremented on
+every `bRunning` event and clamped at zero. The net, not per-session
+keys: non-Steam shortcuts all report `unAppID` 0 and their instance ids
+cannot be trusted to pair an exit event with the launch that created it —
+keying by `unAppID:nInstanceID` would miscount when the same non-Steam
+game was opened twice (exit events landing on keys no launch created).
+The net is immune to those mismatches and collisions, which is all the
+boolean gate needs. On every running/not-running change it pushes
+the boolean via `setGameRunning`, recording the value as pushed only
+once the RPC succeeds — a failed push (the backend can still be coming
+up at import time) is retried on the next lifetime event instead of
+being lost until the state flips again. The plugin entry starts it at import
 time (plugin scope, not `Content`) and `onDismount` unregisters it; a
 missing `SteamClient` global makes it a no-op — the feature is simply
 inactive, there is no fallback signal. The push is the whole game gate:

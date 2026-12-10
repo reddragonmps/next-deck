@@ -37,7 +37,8 @@ def load_main():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     # tests patch the backend modules through main's namespace
-    for name in ("nextcloudcmd", "network", "symlinks", "watcher", "webdav"):
+    for name in ("engine", "nextcloudcmd", "network", "symlinks", "watcher",
+                 "webdav"):
         setattr(module, name, importlib.import_module("backend." + name))
     return module
 
@@ -194,9 +195,9 @@ def start_live_plugin(mod, cfg, local, remote, pair_name,
     """Launch the plugin against a live-server config; returns (plugin, settings).
 
     mod must come from load_main() (the decky stub must exist to reload).
-    fake_binary: argv prefix for the fake nextcloudcmd (None resolves the
-    production binary); transcript_name: the fake client's run-transcript
-    filename inside the settings dir (None: no transcript).
+    fake_binary: argv prefix the test patches into the engine's resolve
+    (None: the production binary); transcript_name: the fake client's
+    run-transcript filename inside the settings dir (None: no transcript).
     """
     settings = tempfile.mkdtemp(prefix="nextdeck-live-")
     os.environ["DECKY_PLUGIN_SETTINGS_DIR"] = settings
@@ -212,4 +213,6 @@ def start_live_plugin(mod, cfg, local, remote, pair_name,
         "pairs": [{"name": pair_name, "local": local, "remote_path": remote}],
     })
     mod.SyncEngine.DEBOUNCE_S = 0.25
-    return mod.Plugin(engine_binary=fake_binary), settings
+    if fake_binary is not None:
+        mod.engine.resolve = lambda: list(fake_binary)
+    return mod.Plugin(), settings

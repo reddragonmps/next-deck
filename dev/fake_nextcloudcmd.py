@@ -6,8 +6,9 @@ Invoked exactly like the real binary:
     <binary> --non-interactive --silent --path <remote_path> <local_dir> <url>
 
 Credentials arrive in env NC_USER/NC_PASSWORD (never argv). Records one JSON
-line per invocation to $NEXTDECK_FAKE_TRANSCRIPT (argv, env credentials, nice
-level — sampled at exit, after the engine renices the child).
+line per invocation to $NEXTDECK_FAKE_TRANSCRIPT (argv, env credentials,
+the OWNCLOUD_UPLOAD_CONFLICT_FILES pin, nice level — sampled at exit, after
+the engine renices the child).
 
 The real client does not follow symlinks (links inside the tree are skipped,
 nextcloud/desktop#250), so neither does this fake: a symlinked source
@@ -91,6 +92,8 @@ def main():
             "argv": argv,
             "nc_user": nc_user,
             "nc_password": pw_val,
+            "upload_conflict_files": os.environ.get(
+                "OWNCLOUD_UPLOAD_CONFLICT_FILES"),
             "nice": os.nice(0),
         }
         with open(transcript, "a", encoding="utf-8") as fh:

@@ -24,11 +24,9 @@ class Inotify:
     IN_ISDIR = 0x40000000
 
     _HEADER = struct.Struct("iIII")
-    _libc_soname = None
 
     def __init__(self):
         libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        Inotify._libc_soname = "libc.so.6"
         self._init1 = libc.inotify_init1
         self._init1.argtypes = [ctypes.c_int]
         self._init1.restype = ctypes.c_int

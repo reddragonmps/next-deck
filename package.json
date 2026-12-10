@@ -1,6 +1,6 @@
 {
   "name": "next-deck",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "Decky plugin: sync local folders with a Nextcloud server via nextcloudcmd (manual, periodic and inotify-driven)",
   "type": "module",
   "scripts": {

@@ -1,10 +1,10 @@
 """Next Deck backend — decky plugin entry point (class Plugin).
 
 Syncs local folders with a Nextcloud server via nextcloudcmd: manual,
-periodic or inotify-driven. The machinery lives in the backend/ package;
-this module only wires the components and exposes the RPC surface.
-Stdlib only; the only subprocess ever spawned is nextcloudcmd itself, and
-credentials travel via environment, never argv.
+periodic, on device wake, at boot or inotify-driven. The machinery lives
+in the backend/ package; this module only wires the components and exposes
+the RPC surface. Stdlib only; the only subprocess ever spawned is
+nextcloudcmd itself, and credentials travel via environment, never argv.
 """
 import asyncio
 import copy
@@ -17,19 +17,16 @@ if _PLUGIN_DIR not in sys.path:
     sys.path.insert(0, _PLUGIN_DIR)
 
 import decky
-from backend import network, webdav
+from backend import conflicts, emit, in_executor, network, webdav
 from backend.config import ConfigError, ConfigStore
 from backend.engine import SyncEngine
 from backend.logring import LogBuffer
-from backend.scheduler import Scheduler
+from backend.scheduler import Scheduler, WakeSync
 from backend.watcher import InotifyWatcher
 
 
 class Plugin:
     """decky plugin backend: lifecycle, RPC surface, component wiring."""
-
-    def __init__(self, engine_binary=None):
-        self._engine_binary = engine_binary
 
     async def _main(self):
         self.loop = asyncio.get_running_loop()
@@ -42,19 +39,21 @@ class Plugin:
         self.config = self.config_store.load()
         self.status = {"state": "idle", "last_sync_at": None,
                        "current_pair": None, "queued": 0, "watcher": "off",
-                       "gaming": False}
+                       "gaming": False, "conflicts": []}
 
         uid = os.getuid()
         self.log_buffer.log(
             "plugin loaded (uid={} user={})".format(uid, pwd.getpwuid(uid).pw_name),
             host="info")
 
-        self.engine = SyncEngine(self, binary=self._engine_binary)
+        self.engine = SyncEngine(self)
         await self.engine.start()
         self.watcher = InotifyWatcher(self)
         await self.watcher.start()
         self.scheduler = Scheduler(self)
         await self.scheduler.start()
+        self.wake = WakeSync(self)
+        await self.wake.start()
         self.route_listener = network.RouteListener(self)
         await self.route_listener.start()
 
@@ -77,6 +76,9 @@ class Plugin:
         route_listener = getattr(self, "route_listener", None)
         if route_listener is not None:
             route_listener.stop()
+        wake = getattr(self, "wake", None)
+        if wake is not None:
+            wake.stop()
         scheduler = getattr(self, "scheduler", None)
         if scheduler is not None:
             scheduler.stop()
@@ -95,23 +97,17 @@ class Plugin:
         """Watcher -> engine routing point."""
         self.engine.on_fs_change(names)
 
-    def _emit(self, event, payload):
-        """Fire one frontend event from the loop; dropped when unloading."""
-        loop = self.loop
-        if loop is not None and not loop.is_closed():
-            try:
-                loop.create_task(decky.emit(event, payload))
-            except RuntimeError:
-                pass
-
     def emit_status(self):
         """Push the current status snapshot as nextdeck/status."""
-        self._emit("nextdeck/status", dict(self.status))
+        emit(self.loop, "nextdeck/status", dict(self.status))
 
     def notify_synced(self, info):
         """Push a sync-completed notification to the frontend (toast)."""
-        self._emit("nextdeck/synced", info)
+        emit(self.loop, "nextdeck/synced", info)
 
+    def notify_conflicts(self, info):
+        """Push a conflict-detection notification to the frontend (toast)."""
+        emit(self.loop, "nextdeck/conflicts", info)
 
     async def get_state(self):
         """Config + status snapshot for the frontend's initial render.
@@ -130,6 +126,36 @@ class Plugin:
         """Request every complete pair (the worker restores config order)."""
         self.engine.request(p["name"] for p in self.config["pairs"] if p["local"])
 
+    async def get_conflicts(self):
+        """The pending conflict files (pairs changed on both the server and
+        locally) for the resolve dialog."""
+        return {"conflicts": [dict(c) for c in self.status["conflicts"]]}
+
+    async def resolve_conflicts(self, decisions):
+        """Apply keep-local / keep-cloud decisions for conflicted files."""
+        if not isinstance(decisions, list):
+            raise ConfigError("Decisions must be a list")
+        clean = []
+        for d in decisions:
+            if (not isinstance(d, dict)
+                    or not isinstance(d.get("pair"), str)
+                    or not (d.get("rel") is None or isinstance(d.get("rel"), str))
+                    or not isinstance(d.get("path"), str)
+                    or d.get("keep") not in ("local", "cloud")):
+                raise ConfigError(
+                    "Each decision needs pair (string), rel (string or null), "
+                    "path (string) and keep (local|cloud)")
+            if not conflicts.is_relative_safe(d["path"]) or (
+                    d["rel"] is not None
+                    and not conflicts.is_relative_safe(d["rel"])):
+                raise ConfigError(
+                    "rel and path must stay inside the pair folder: relative "
+                    "paths, never absolute, no '..' segments")
+            clean.append({"pair": d["pair"], "rel": d["rel"],
+                          "path": d["path"], "keep": d["keep"]})
+        resolved, failed = self.engine.resolve_conflicts(clean)
+        return {"resolved": resolved, "failed": failed}
+
     async def set_game_running(self, running):
         """Frontend game-session signal: Steam's app-lifetime
         notifications (src/lib/gameSessions.ts) pushed as running/not.
@@ -142,10 +168,9 @@ class Plugin:
         """Create an empty pair row; inert until filled in via update_pair."""
         if not isinstance(name, str):
             raise ConfigError("Pair name is required (non-empty)")
-        candidate = copy.deepcopy(self.config)
-        candidate["pairs"].append({"name": name, "local": "", "remote_path": ""})
-        clean = self.config_store.save(candidate)
-        self.config = clean
+        clean = self._commit_config(
+            lambda c: c["pairs"].append({"name": name, "local": "",
+                                         "remote_path": ""}))
         pair = clean["pairs"][-1]
         self.log_buffer.log("pair {!r} added".format(pair["name"]),
                             pair=pair["name"], host="info")
@@ -160,13 +185,10 @@ class Plugin:
         if not isinstance(patch, dict):
             raise ConfigError("Patch must be an object")
         old = self.config["pairs"][idx]
-        candidate = copy.deepcopy(self.config)
-        candidate["pairs"][idx].update(
-            {k: v for k, v in patch.items()
-             if k in ("name", "local", "remote_path")})
-        clean = self.config_store.save(candidate)
-        self.config = clean
-        new = clean["pairs"][idx]
+        fields = {k: v for k, v in patch.items()
+                  if k in ("name", "local", "remote_path")}
+        self._commit_config(lambda c: c["pairs"][idx].update(fields))
+        new = self.config["pairs"][idx]
         if (new["name"] != old["name"]) or (new["local"] != old["local"]):
             await self.watcher.rebuild()
         self.engine.invalidate_sync_state()
@@ -175,10 +197,8 @@ class Plugin:
 
     async def remove_pair(self, idx):
         self._check_pair_index(idx)
-        candidate = copy.deepcopy(self.config)
-        removed = candidate["pairs"].pop(idx)
-        clean = self.config_store.save(candidate)
-        self.config = clean
+        removed = self.config["pairs"][idx]
+        self._commit_config(lambda c: c["pairs"].pop(idx))
         await self.watcher.rebuild()
         self.engine.invalidate_sync_state()
         self.log_buffer.log("pair {!r} removed".format(removed["name"]),
@@ -192,12 +212,24 @@ class Plugin:
             raise ConfigError(
                 "Pair index {} out of range ({} pair(s))".format(idx, len(pairs)))
 
+    def _commit_config(self, mutate):
+        """The single config-mutation path: deepcopy the config, apply
+        ``mutate``, validate + persist, then commit memory. ConfigStore
+        validates before writing, so an invalid mutation raises ConfigError
+        and the in-memory config is never replaced."""
+        candidate = copy.deepcopy(self.config)
+        mutate(candidate)
+        clean = self.config_store.save(candidate)
+        self.config = clean
+        return clean
+
     async def save_config(self, cfg):
         """Validate -> atomic write -> hot-swap everything.
 
         An empty password keeps the saved one. Sequence: persist, re-probe
-        the binary, restart the scheduler with the new interval, rebuild the
-        watch tree if pairs/watch_changes changed, emit status.
+        the binary, restart the scheduler and the wake detector with the
+        new settings, rebuild the watch tree if pairs/watch_changes
+        changed, emit status.
         """
         if isinstance(cfg, dict) and not cfg.get("password"):
             cfg = dict(cfg)
@@ -217,6 +249,9 @@ class Plugin:
         scheduler = getattr(self, "scheduler", None)
         if scheduler is not None:
             scheduler.restart()
+        wake = getattr(self, "wake", None)
+        if wake is not None:
+            wake.restart()
         watcher = getattr(self, "watcher", None)
         if (watcher is not None
                 and (self._pair_signature(clean["pairs"]) != old_pairs
@@ -238,15 +273,13 @@ class Plugin:
         """Depth-1 listing of a cloud folder for the folder picker.
 
         Directories only; credentials come from the saved config and never
-        leave the backend. Runs in the executor: urllib blocks.
+        leave the backend.
         """
         cfg = self.config
         if not (cfg["user"] and cfg["password"] and cfg["url"]):
             raise ConfigError(
                 "Save the server settings (user, password, URL) before browsing")
-        loop = asyncio.get_running_loop()
-        resolved, entries = await loop.run_in_executor(
-            None, webdav.browse_sync, cfg, path)
+        resolved, entries = await in_executor(webdav.browse_sync, cfg, path)
         return {"path": resolved, "entries": entries}
 
     async def set_log_stream(self, enabled):

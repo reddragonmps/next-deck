@@ -19,11 +19,12 @@ export const es = {
   "sync.watcherUnavailable": "El vigilante del sistema de archivos no está disponible en este sistema; la sincronización manual y periódica sigue funcionando.",
   "sync.failed": "Error de sincronización{pair} — consulta los registros",
   "sync.gamePaused": "Sincronización pausada — hay un juego en ejecución",
+  "sync.conflicts": "{count} archivo(s) cambiados en el servidor y en este dispositivo",
+  "sync.resolveConflicts": "Resolver conflictos",
 
   "notify.synced": "{pair}: sincronización completada",
-  "notify.syncedLink": "{pair}/{rel}: sincronización completada",
   "notify.failed": "{pair}: error de sincronización — consulta los registros",
-  "notify.failedLink": "{pair}/{rel}: error de sincronización — consulta los registros",
+  "notify.conflicts": "{count} archivo(s) cambiados en ambos lados — elige cuál conservar",
 
   "folders.emptyList": "Aún no hay carpetas — añade una abajo.",
   "folders.newName": "Nombre de la nueva carpeta",
@@ -45,6 +46,7 @@ export const es = {
   "config.watchChanges": "Sincronizar al cambiar el directorio",
   "config.followSymlinks": "Seguir enlaces simbólicos",
   "config.syncOnBoot": "Sincronizar al iniciar",
+  "config.syncOnWake": "Sincronizar al despertar del dispositivo",
   "config.pauseOnGame": "Pausar sincronización durante el juego",
   "config.save": "Guardar",
   "config.saved": "Configuración guardada",
@@ -52,4 +54,10 @@ export const es = {
 
   "logs.title": "Registros",
   "logs.empty": "(aún no hay registros)",
+
+  "conflicts.title": "Archivos en conflicto",
+  "conflicts.intro": "Estos archivos cambiaron en el servidor y en este dispositivo. La versión del servidor quedó con el nombre original; la versión local se guardó como copia en conflicto. Elige cuál conservar: al conservar la local se subirá en la siguiente sincronización; al conservar la del servidor se descarta la copia local.",
+  "conflicts.keepLocal": "Conservar local",
+  "conflicts.keepCloud": "Conservar servidor",
+  "conflicts.empty": "(sin conflictos)",
 } as const;

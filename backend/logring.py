@@ -5,6 +5,8 @@ from datetime import datetime
 
 import decky
 
+from backend import emit
+
 
 class LogBuffer:
     """Ring of the last CAPACITY timestamped lines; no log file.
@@ -18,7 +20,7 @@ class LogBuffer:
 
     CAPACITY = 1000
 
-    def __init__(self, loop=None):
+    def __init__(self, loop):
         self._lines = deque(maxlen=self.CAPACITY)
         self._end = 0
         self._viewers = False
@@ -33,18 +35,13 @@ class LogBuffer:
         if host is not None:
             log_fn = decky.logger.warning if host == "warning" else decky.logger.info
             log_fn(message)
-        if self._viewers and not self._ping_queued and self._loop is not None:
+        if self._viewers and not self._ping_queued:
             self._ping_queued = True
             self._loop.call_soon(self._ping_logs)
 
     def _ping_logs(self):
         self._ping_queued = False
-        loop = self._loop
-        if loop is not None and not loop.is_closed():
-            try:
-                loop.create_task(decky.emit("nextdeck/logs_updated"))
-            except RuntimeError:
-                pass
+        emit(self._loop, "nextdeck/logs_updated")
 
     def get_logs(self, since=0):
         """Lines with sequence >= since, clamped to what the ring holds."""

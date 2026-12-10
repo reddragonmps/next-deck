@@ -3,12 +3,25 @@
 Events route to the engine as scopes: a pair name for changes in the pair's
 real tree, or a ("link", pair, rel) tuple for changes inside a directory
 symlink's target — those sync only the changed symlink, not the whole pair.
+Client-state files (sync journals) and conflict files ("(conflicted copy
+...)" ) are filtered by name: the client excludes conflict files from
+syncing itself, and the engine owns them through detection + the user's
+keep-local / keep-cloud choice, so they never dirty a scope.
+
+Close-write events are additionally filtered by CONTENT: a per-path sha256
+cache tells "the file closed with bytes it already had" (an emulator
+opening a save without writing) from a real change — the former never
+dirty-marks a scope, so a game session with unchanged saves costs no sync.
+The filter is content-exact and fails safe (uncached, unreadable or
+oversized files always dirty-mark): it can only ever drop verified-no-op
+events, never a change.
 """
 import asyncio
 import errno
+import hashlib
 import os
 
-from backend import symlinks
+from backend import conflicts, symlinks
 from backend.inotify_linux import Inotify
 
 
@@ -30,6 +43,8 @@ _WATCH_MASK = (Inotify.IN_CREATE | Inotify.IN_DELETE | Inotify.IN_MOVED_FROM
 _CLIENT_STATE_PREFIXES = (".nextcloudsync", ".owncloudsync", ".sync_", "._sync_",
                           ".csync_journal.db")
 
+_CONTENT_HASH_MAX = 16 * 1024 * 1024
+
 
 def _is_client_state_file(name):
     return any(name.startswith(p) for p in _CLIENT_STATE_PREFIXES)
@@ -38,7 +53,7 @@ def _is_client_state_file(name):
 class InotifyWatcher:
     """Recursive watch tree: one watch per directory, owner-set map.
 
-    _wds is {wd: [path, set(pair names)]} — a directory shared by overlapping
+    _wds is {wd: (path, set of pair names)} — a directory shared by overlapping
     pairs is ONE watch with O(1) event-to-pairs mapping. New subdirectories
     are watched on IN_CREATE|IN_ISDIR (a fresh directory symlink is caught by
     IN_CREATE plus an islink check — the kernel never sets IN_ISDIR for
@@ -53,6 +68,7 @@ class InotifyWatcher:
         self._wds = {}
         self._link_targets = {}
         self._link_wds = {}
+        self._content_cache = {}
         self.available = True
         self._max_watches = None
         self._limit_hit = False
@@ -92,6 +108,7 @@ class InotifyWatcher:
         self._limit_hit = False
         self._link_targets = {}
         self._link_wds = {}
+        self._content_cache = {}
         for pair in self._plugin.config["pairs"]:
             if not pair["local"]:
                 continue
@@ -186,14 +203,15 @@ class InotifyWatcher:
                     "cannot watch {}: {} (skipped)".format(path, exc),
                     host="warning")
                 continue
-            entry = self._wds.get(wd)
-            if entry is None:
+            existing = self._wds.get(wd)
+            if existing is None:
                 self._wds[wd] = (path, set(names))
                 ctx = self._link_ctx_for(path)
                 if ctx:
                     self._link_wds[wd] = ctx
             else:
-                entry[1].update(names)
+                _root, owners = existing
+                owners.update(names)
             try:
                 with os.scandir(path) as it:
                     entries = list(it)
@@ -253,12 +271,18 @@ class InotifyWatcher:
         return scopes
 
     def _drop_watches_under(self, path):
-        """Drop ``path``'s watch plus every descendant watch."""
+        """Drop ``path``'s watch plus every descendant watch, and evict the
+        content-cache entries under ``path`` — file-level DELETE/MOVED_FROM
+        eviction never sees files inside a dropped subtree, so without
+        this their entries would linger until the next watch-tree rebuild."""
         prefix = path.rstrip(os.sep) + os.sep
         victims = [wd for wd, (p, _owners) in list(self._wds.items())
                    if p == path or p.startswith(prefix)]
         if not victims:
             return
+        stale = [key for key in self._content_cache if key.startswith(prefix)]
+        for key in stale:
+            del self._content_cache[key]
         for wd in victims:
             del self._wds[wd]
             self._link_wds.pop(wd, None)
@@ -293,6 +317,24 @@ class InotifyWatcher:
                     "event handler error: {!r}".format(exc), host="warning")
         return changed
 
+    def _content_unchanged(self, path):
+        """True when ``path``'s content hashes to the last observed value —
+        a close-write that changed nothing (an emulator opening a save file
+        without writing to it). The cache is per-path content state,
+        refreshed on every observed close-write; uncached, unreadable and
+        oversized files are never filtered — the over-sync direction is
+        safe, a wrongly-dropped change is not."""
+        try:
+            if os.path.getsize(path) > _CONTENT_HASH_MAX:
+                return False
+            with open(path, "rb") as fh:
+                digest = hashlib.sha256(fh.read()).hexdigest()
+        except OSError:
+            return False
+        known = self._content_cache.get(path)
+        self._content_cache[path] = digest
+        return known == digest
+
     def _handle_event(self, wd, mask, name):
         if mask & Inotify.IN_Q_OVERFLOW:
             return self._on_overflow()
@@ -300,7 +342,8 @@ class InotifyWatcher:
             self._wds.pop(wd, None)
             self._link_wds.pop(wd, None)
             return set()
-        if name and _is_client_state_file(name):
+        if name and (_is_client_state_file(name)
+                     or conflicts.is_conflict_name(name)):
             return set()
         entry = self._wds.get(wd)
         if entry is None:
@@ -325,6 +368,11 @@ class InotifyWatcher:
                         self._add_tree(set(owners), os.path.realpath(child))
                 except OSError:
                     pass
+        if name and mask & Inotify.IN_CLOSE_WRITE:
+            if self._content_unchanged(os.path.join(path, name)):
+                return set()
+        if name and mask & (Inotify.IN_DELETE | Inotify.IN_MOVED_FROM):
+            self._content_cache.pop(os.path.join(path, name), None)
         return self._scopes_for(wd, owners)
 
     def _on_overflow(self):

@@ -69,7 +69,6 @@ def ensure_remote_dirs_sync(cfg, remote_path, ensured):
     """MKCOL every segment of ``remote_path`` not already in ``ensured``;
     (ok, error).
 
-    Runs in the loop's default executor (urllib blocks, the loop must not).
     ``ensured`` is the session's set of dav paths already created — shared
     prefixes across links are not created twice. Stops at the first failing
     segment; later segments would fail behind it anyway.

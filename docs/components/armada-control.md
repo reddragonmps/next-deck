@@ -98,7 +98,7 @@ scroller, plus the title/nav elements.
 
 ### Modal framework — `src/armada-control/components/ArmadaModalRoot.tsx`, `modalFocusView.tsx`
 
-next-deck's own dialogs (LogsModal, FolderPickerModal) and the
+next-deck's own dialogs (LogsModal, FolderPickerModal, ConflictModal) and the
 pair-remove confirmation are built on the framework as-is; its dialogs
 render `armada-control-dialog*` classes, styled by the dependency's
 stylesheet.
@@ -178,6 +178,20 @@ Cloud folder picker modelled on the decky file picker: icon folder rows, an
   effect); empty folders show "(no subfolders)".
 - Used by the Folders tab for the pair's remote path; `onPick` saves it
   via `updatePair`.
+
+### ConflictModal — `src/components/ConflictModal.tsx`
+
+The keep-local / keep-cloud dialog for conflicted files (frontend.md has
+the behaviour; this is its shape on the framework): header, an intro line
+explaining what happened and what each choice does, then one block per
+pending conflict — the `pair[/rel]: path` line plus **Keep local** and
+**Keep cloud** buttons, the pair wrapped in a nested `SteamNavigation`
+scope claiming D-pad left/right to swap focus between them — and a Close
+footer. While loading it renders the
+dependency's `LoadingState` (compact); RPC errors render as an
+`armada-note-error` line. It re-pulls the list on every
+`nextdeck/conflicts` event while open, so conflicts detected mid-dialog
+appear without reopening.
 
 ## Layout & scroll primitives
 
@@ -261,7 +275,8 @@ reliably win.
 Classes reused from the dependency: `armada-icon` (the plugin's SVG
 icons) and `armada-note-error` (failure notes — red = a failure
 happened). Amber warning notes (degraded-but-working: watcher
-unavailable, sync paused in game) have no dependency class: they are a
+unavailable, sync paused in game; action-needed: pending conflicts) have
+no dependency class: they are a
 `<span>` inside the note row, colored with `theme.warning` inline.
 
 ### Rows — no boxes
@@ -280,14 +295,13 @@ thin separator), that row's `bottomSeparator` is set to `none` —
 armada's own pattern — so thin and thick lines never double up. The
 square icon buttons are the dependency CompactButton with inline
 styles, flush right, so the buttons share one right-hand column and
-focus walks a clean vertical axis. The Config tab keeps the
-dependency's `Subsection` heading (armada-subheader) over standard
-rows: the inline interval Field and `ToggleRow`s, all with standard
-separators; the Server tab's placeholder-in-box fields (label-less
-`Field` + bare `TextField` — the Folders add-row pattern) sit under no
-heading — the tab name carries it. The only inline geometry left is
-functional: the row flex (title/path left, button right), path
-ellipsis, and the interval controls' widths.
+focus walks a clean vertical axis. Both settings tabs render standard
+rows with no group heading — the tab name carries it: the Config tab's
+inline interval Field and `ToggleRow`s, the Server tab's
+placeholder-in-box fields (label-less `Field` + bare `TextField` — the
+Folders add-row pattern), all with standard separators. The only inline
+geometry left is functional: the row flex (title/path left, button
+right), path ellipsis, and the interval controls' widths.
 
 Config interval row: an inline Field (`childrenLayout="inline"` +
 `childrenContainerWidth="max"` — the documented inline-row pattern) —

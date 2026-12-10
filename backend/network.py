@@ -62,7 +62,7 @@ class RouteListener:
                                  socket.NETLINK_ROUTE)
             sock.bind((0, RTMGRP_IPV4_ROUTE))
             sock.setblocking(False)
-        except (OSError, AttributeError) as exc:
+        except OSError as exc:
             if sock is not None:
                 sock.close()
             log.log("network-recovery listener unavailable ({}); deferred "

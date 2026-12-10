@@ -16,6 +16,7 @@ committed after validation passes.
 | `watch_changes` | bool | default true |
 | `follow_symlinks` | bool | default false — directory symlinks get their own sync runs against the matching cloud subfolder (symlinks.md) |
 | `sync_on_boot` | bool | default true — request one sync of every complete pair when the plugin loads |
+| `sync_on_wake` | bool | default true — request one sync of every complete pair when the device wakes from suspend (scheduler.md) |
 | `pause_sync_on_game` | bool | default true — defer syncs while a game is running (sync-engine.md, frontend.md) |
 | `pairs` | list | unique non-empty `name`; `local` absolute (or `""` = not filled in yet); `remote_path` starts with `/` (or `""`) |
 

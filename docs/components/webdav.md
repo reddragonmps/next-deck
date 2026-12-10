@@ -57,4 +57,3 @@ fail safe and run the sync anyway. The response is read with the same
 no-XML string scan as browse (`_parse_etag`): the first getetag element
 (any namespace prefix) wins, and its raw text is kept — the server
 escapes the quotes (`&quot;`) — because only exact comparison matters.
-Runs in the loop's default executor: urllib blocks, the loop must not.

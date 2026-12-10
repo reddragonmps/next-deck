@@ -15,24 +15,20 @@ export interface Config {
   watch_changes: boolean;
   follow_symlinks: boolean;
   sync_on_boot: boolean;
+  sync_on_wake: boolean;
   pause_sync_on_game: boolean;
   pairs: Pair[];
 }
 
-export interface ConfigPayload {
-  user: string;
-  password: string;
-  url: string;
-  sync_interval_value: number;
-  sync_interval_unit: IntervalUnit;
-  watch_changes: boolean;
-  follow_symlinks: boolean;
-  sync_on_boot: boolean;
-  pause_sync_on_game: boolean;
-  pairs: Pair[];
-}
+export type ConfigPayload = Omit<Config, "password_set"> & { password: string };
 
 export type SyncState = "idle" | "syncing" | "error";
+
+export interface ConflictInfo {
+  pair: string;
+  rel: string | null;
+  path: string;
+}
 
 export interface Status {
   state: SyncState;
@@ -41,6 +37,7 @@ export interface Status {
   queued: number;
   watcher: "on" | "off" | "unavailable";
   gaming: boolean;
+  conflicts: ConflictInfo[];
 }
 
 export interface StatePayload {
@@ -61,6 +58,25 @@ export interface BrowsePayload {
 
 export interface SyncedPayload {
   pair: string;
-  rel: string | null;
   ok: boolean;
+}
+
+export interface ConflictCountPayload {
+  count: number;
+}
+
+export interface ConflictListPayload {
+  conflicts: ConflictInfo[];
+}
+
+export interface ResolveDecision {
+  pair: string;
+  rel: string | null;
+  path: string;
+  keep: "local" | "cloud";
+}
+
+export interface ResolvePayload {
+  resolved: ConflictInfo[];
+  failed: (ConflictInfo & { error: string })[];
 }

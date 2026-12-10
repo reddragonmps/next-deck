@@ -195,7 +195,6 @@ def browse_sync(cfg, path):
     Directories only — the picker selects cloud folders. ``path`` is
     validated (absolute, no ".." segments); the response is parsed
     namespace-agnostically and the queried collection itself is skipped.
-    Runs in the loop's default executor: urllib blocks, the loop must not.
     """
     dav_path = _browse_path(path)
     req = Request(_dav_url(cfg["url"], cfg["user"], dav_path), method="PROPFIND",

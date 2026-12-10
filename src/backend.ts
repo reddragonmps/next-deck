@@ -1,5 +1,14 @@
 import { callable } from "@decky/api";
-import type { BrowsePayload, ConfigPayload, LogsPayload, Pair, StatePayload } from "./types";
+import type {
+  BrowsePayload,
+  ConfigPayload,
+  ConflictListPayload,
+  LogsPayload,
+  Pair,
+  ResolveDecision,
+  ResolvePayload,
+  StatePayload,
+} from "./types";
 
 export const getState = callable<[], StatePayload>("get_state");
 export const saveConfig = callable<[ConfigPayload], void>("save_config");
@@ -11,3 +20,6 @@ export const setGameRunning = callable<[boolean], void>("set_game_running");
 export const getLogs = callable<[number], LogsPayload>("get_logs");
 export const setLogStream = callable<[boolean], void>("set_log_stream");
 export const browseRemote = callable<[string], BrowsePayload>("browse_remote");
+export const getConflicts = callable<[], ConflictListPayload>("get_conflicts");
+export const resolveConflicts =
+  callable<[ResolveDecision[]], ResolvePayload>("resolve_conflicts");

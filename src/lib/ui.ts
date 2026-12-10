@@ -15,14 +15,8 @@ export function toastError(body: string) {
 }
 
 export function toastSynced(info: SyncedPayload) {
-  const body = info.rel
-    ? info.ok
-      ? t("notify.syncedLink", { pair: info.pair, rel: info.rel })
-      : t("notify.failedLink", { pair: info.pair, rel: info.rel })
-    : info.ok
-      ? t("notify.synced", { pair: info.pair })
-      : t("notify.failed", { pair: info.pair });
-  toast(body);
+  toast(info.ok ? t("notify.synced", { pair: info.pair })
+                : t("notify.failed", { pair: info.pair }));
 }
 
 export function formatLastSync(iso: string | null): string {

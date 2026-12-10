@@ -9,6 +9,7 @@ release everything.
 Run:  python3 dev/smoke_inotify.py
 """
 import asyncio
+import ctypes
 import fcntl
 import os
 import shutil
@@ -58,13 +59,24 @@ def main():
     # 1. import + construction must spawn ZERO subprocesses.
     before = child_pids()
     load_main()   # the whole backend import chain; must spawn nothing
-    # main.py no longer re-exports Inotify; import it from its own module
-    # (already loaded by main's chain, so this adds no import cost).
     from backend.inotify_linux import Inotify
-    ino = Inotify()
+    # libc must load by soname (find_library can spawn ldconfig): spy on
+    # the CDLL call.
+    real_cdll = ctypes.CDLL
+    sonames = []
+
+    def spy_cdll(name, *args, **kwargs):
+        sonames.append(name)
+        return real_cdll(name, *args, **kwargs)
+
+    ctypes.CDLL = spy_cdll
+    try:
+        ino = Inotify()
+    finally:
+        ctypes.CDLL = real_cdll
     after = child_pids()
     assert after == before, "import/construct spawned processes: {}".format(after - before)
-    assert Inotify._libc_soname, "libc was not loaded by soname"
+    assert sonames == ["libc.so.6"], "libc was not loaded by soname: {}".format(sonames)
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue

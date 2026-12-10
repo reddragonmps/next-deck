@@ -4,6 +4,7 @@ import { syncNow } from "../backend";
 import { t } from "../i18n";
 import { formatLastSync, errMsg, toastError } from "../lib/ui";
 import type { Status } from "../types";
+import { ConflictModal } from "../components/ConflictModal";
 import { LogsModal } from "../components/LogsModal";
 import { showArmadaModal } from "../armada-control/components/modalFocusView";
 import { theme } from "../armada-control/theme";
@@ -46,6 +47,15 @@ export function SyncTab({ status }: { status: Status }) {
       )}
       {status.gaming && (
         <SupportingText><span style={warningStyle}>{t("sync.gamePaused")}</span></SupportingText>
+      )}
+      {status.conflicts.length > 0 && (
+        <>
+          <div className="armada-section-divider" />
+          <SupportingText><span style={warningStyle}>{t("sync.conflicts", { count: status.conflicts.length })}</span></SupportingText>
+          <ButtonRow layout="below" onClick={() => showArmadaModal(<ConflictModal />)}>
+            {t("sync.resolveConflicts")}
+          </ButtonRow>
+        </>
       )}
     </PanelSection>
   );

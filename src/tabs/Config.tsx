@@ -22,6 +22,7 @@ export interface ConfigDrafts {
   intervalValue: string;
   unit: IntervalUnit;
   syncOnBoot: boolean;
+  syncOnWake: boolean;
   watchChanges: boolean;
   followSymlinks: boolean;
   pauseOnGame: boolean;
@@ -35,6 +36,7 @@ export function draftsFromConfig(config: Config): ConfigDrafts {
     intervalValue: String(config.sync_interval_value),
     unit: config.sync_interval_unit,
     syncOnBoot: config.sync_on_boot,
+    syncOnWake: config.sync_on_wake,
     watchChanges: config.watch_changes,
     followSymlinks: config.follow_symlinks,
     pauseOnGame: config.pause_sync_on_game,
@@ -88,6 +90,7 @@ function saveSettings(drafts: ConfigDrafts, config: Config, onSaved: () => void)
         watch_changes: drafts.watchChanges,
         follow_symlinks: drafts.followSymlinks,
         sync_on_boot: drafts.syncOnBoot,
+        sync_on_wake: drafts.syncOnWake,
         pause_sync_on_game: drafts.pauseOnGame,
         pairs: config.pairs,
       });
@@ -143,6 +146,11 @@ export function ConfigTab({ drafts, setDrafts, config, onSaved }: SettingsTabPro
         label={t("config.syncOnBoot")}
         value={drafts.syncOnBoot}
         onChange={(syncOnBoot) => setDrafts({ syncOnBoot })}
+      />
+      <ToggleRow
+        label={t("config.syncOnWake")}
+        value={drafts.syncOnWake}
+        onChange={(syncOnWake) => setDrafts({ syncOnWake })}
       />
       <ToggleRow
         label={t("config.watchChanges")}

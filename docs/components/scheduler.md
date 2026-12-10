@@ -1,6 +1,7 @@
 # Scheduler — `backend/scheduler.py`
 
-Periodic sync as ONE timerfd on `CLOCK_BOOTTIME` — never a sleeping task.
+Periodic sync and wake detection as CLOCK_BOOTTIME timerfds — never a
+sleeping task.
 
 ## Why not the loop's own timer
 
@@ -48,3 +49,23 @@ s=1, m=60, h=3600); validation guarantees 0 (disabled) or ≥ 30 s. A 0
 interval disarms the timer (`timerfd_settime` with both fields zero) and
 logs "periodic sync: disabled"; a nonzero interval logs "periodic sync:
 interval set to N unit" — one of the first-boot log lines.
+
+## Wake detection (`WakeSync`)
+
+`sync_on_wake` (config, default true) adds a second CLOCK_BOOTTIME
+timerfd used purely as a resume detector. It fires on a fixed cadence
+(`CHECK_S`, 10 s — not a sync interval), and each fire compares the
+kernel's accumulated suspend time (`_suspend_delta()`: CLOCK_BOOTTIME
+minus CLOCK_MONOTONIC — constant while the system runs, growing by the
+sleep duration on every resume) against the previous fire's value.
+Growth means the system slept in between: every complete pair is
+requested (a full request — trees plus symlinks) and one "device resumed
+from suspend" line is logged. No growth means a quiet fire — zero work
+beyond the comparison.
+
+The comparison is level-triggered, not edge-triggered: a sleep that
+happened while the timer was disarmed (option off) is still caught by
+the first fire after re-arm, and a sleep shorter than one period
+surfaces on the next fire — at most `CHECK_S` after the resume. The
+option disarms the timer (`restart()` runs on every config save, like
+the periodic one), so an off toggle costs nothing beyond the held fd.
