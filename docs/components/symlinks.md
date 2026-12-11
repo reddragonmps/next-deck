@@ -1,39 +1,52 @@
-# Symlink handling — `backend/symlinks.py`
+# Symlinks — `backend/symlinks.py`
 
-Why this module exists: `nextcloudcmd` ignores symlinks inside the synced
-tree (nextcloud/desktop#250), so the backend interprets them — every
-directory symlink gets its own sync run against the link's real target,
-mapped to the matching cloud subfolder. The client also aborts when its
-`--path` target does not exist on the server (only the GUI wizard creates
-remote folders, with MKCOL) — so missing remote folders are created first
-(the WebDAV primitives live in webdav.py). File symlinks and broken links
-cannot be synced this way (the client's source root must be a directory)
-and are reported as warnings.
+How folders that are symlinks get synced, and why the plugin has to
+interpret them itself.
 
-## Functions
+## Why
 
-- `remote_join(remote_path, rel)` — cloud subfolder for a symlink at
-  root-relative path `rel` (pair remote path + link path).
-- `dav_paths(remote_path)` — every segment of the path top-down:
-  `/Juegos/Emu Saves/x` → `["Juegos", "Juegos/Emu Saves", "Juegos/Emu
-  Saves/x"]`. Used for MKCOL ensure and cache invalidation.
-- `scan_link_dirs(root)` — walks `root` WITHOUT following symlinks and
-  classifies what it finds into `(dir_links, file_links, broken)`:
-  - `dir_links`: (root-relative path, realpath) — each gets its own sync
-    run. The scandir walk never follows, so link cycles cannot recurse.
-  - `file_links` / `broken`: reported, not synced.
-- `ensure_remote_dirs_sync(cfg, remote_path, ensured)` — MKCOL every segment
-  of `remote_path` not already in `ensured` (the session's set of dav paths
-  already created — shared prefixes across links are not created twice).
-  Stops at the first failing segment; later segments would fail behind it
-  anyway. Returns `(ok, error)`.
+Two limitations of `nextcloudcmd`:
 
-`webdav_mkcol` is re-exported here because the test suite patches it at
-this module's name.
+1. It **ignores symlinks inside the synced tree** — a link to a folder just
+   doesn't get synced (nextcloud/desktop#250).
+2. It **aborts when its target cloud folder does not exist** — only the GUI
+   wizard creates remote folders.
 
-The engine only calls `ensure_remote_dirs_sync` when the link's cloud
-folder is not already proven to exist: a full request's gate probe
-(`webdav_etag` success) proves the folder exists and the link run skips
-the ensure phase entirely (MKCOL on an existing folder is a no-op
-anyway). Only probe failures — folder genuinely missing or a transient
-server error — pay for the MKCOL chain.
+The plugin works around both: when **Follow symlinks** is on, every
+directory symlink inside a pair gets **its own sync run**, with the link's
+real target folder synced to the matching cloud subfolder, and the missing
+cloud folders are created beforehand (MKCOL — see
+[sync-engine.md](sync-engine.md)).
+
+Example: a pair rooted at `~/test` with `~/test/MyLink -> ~/games/saves`
+syncs `~/games/saves` to the cloud folder `/test/MyLink`. To the server, a
+linked folder looks like an ordinary one.
+
+## What the scanner finds
+
+`scan_link_dirs` walks a pair's tree **without following symlinks** (so
+link cycles cannot recurse) and classifies every symlink:
+
+- **directory links** — target is a directory: each gets its own sync run,
+  reported as (path-inside-the-pair, real target).
+- **file links** — target is a file: cannot be synced this way (the
+  client's source root must be a directory); logged and skipped.
+- **broken links** — target missing: logged and skipped.
+
+## Path helpers
+
+- `remote_join` maps a link's path inside the pair to its cloud subfolder
+  (`/test` + `MyLink` → `/test/MyLink`).
+- `dav_paths` splits a cloud path into its segments top-down
+  (`/Juegos/Emu Saves/x` → `Juegos`, `Juegos/Emu Saves`,
+  `Juegos/Emu Saves/x`) — that is the order the MKCOL ensure phase walks.
+- `mkcol_segment` creates one cloud folder (the single MKCOL call site;
+  the engine reserves segments and waits for parent folders before calling
+  it).
+
+## Interaction with the watcher
+
+The watcher watches link targets at their **real paths** (the kernel never
+follows links), so a change inside a linked folder is noticed — and routed
+to that link's scope, syncing only the changed link, not the whole pair.
+See [watcher.md](watcher.md).

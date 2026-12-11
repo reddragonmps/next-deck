@@ -1,31 +1,36 @@
 # Log ring — `backend/logring.py`
 
-Memory-only log ring with pull-based delivery to open viewers. No log file
-is ever written.
+The memory behind the in-app log viewer. There is no log file: the plugin
+keeps the last 1000 timestamped lines in a ring buffer in memory, and the
+UI pulls what it needs.
 
-## Design
+## How it works
 
-`deque` of the last `CAPACITY` (1000) timestamped lines. Every line carries
-an implicit sequence number (`_end` = the number after the newest line).
-Viewers pull with `get_logs(since)` after a `nextdeck/logs_updated` ping.
+- Every line gets an implicit sequence number. The ring is a deque of the
+  last 1000 lines; older lines fall off and are gone for good.
+- The viewer doesn't get pushed a stream. It pulls: the ring sends a cheap
+  "lines updated" ping, and the UI calls `get_logs(since)` with the last
+  sequence number it saw. The backend returns whatever it still holds,
+  clamped to the ring.
+- Pings are batched (one per burst of log lines) and **only sent while a
+  viewer is open** — a big sync spawns hundreds of lines, and nobody should
+  pay for pings no one listens to.
 
-## Delivery gating
+## Two audiences, one call
 
-- Pings are batched (one `call_soon` per burst, `_ping_queued` guard) — a
-  big sync spawns hundreds of lines and must not spawn hundreds of events.
-- Pings are only sent while a viewer is open (`set_log_stream(enabled)`
-  from the LogsModal open/close).
-- Lifecycle/error lines are also echoed to `decky.logger` (`host="info" |
-  "warning"`) so they stay in the host log.
+`log()` takes an optional `host=` argument. Lines passed with it are also
+echoed to the Decky host logger (`decky.logger`), which keeps them in the
+loader's journal — the lifecycle and error lines ("plugin loaded", "sync
+worker crashed", config warnings) belong there so they survive even with no
+viewer ever opened. Lines *without* `host=` are ring-only: visible in the
+in-app Logs dialog, invisible anywhere else.
 
-## `get_logs(since)`
+That distinction matters when debugging on the device: a quiet host log is
+not evidence that nothing happened — high-volume lines (skip notices,
+game-gate transitions, nextcloudcmd's own output) are ring-only by design.
 
-Returns `{end, lines}`: lines with sequence ≥ since, clamped to what the
-ring holds. If `since > end` the plugin reloaded (counters restarted) and
-the window resets to the whole ring.
+## Line format
 
-## Frontend side
-
-The LogsModal holds a sequence watermark (`endRef`), pulls the full ring on
-open, pulls only what is new on each ping, and caps its own list at the
-ring size so a long session stays bounded. See armada-control.md.
+`[timestamp] [pair name] message` — the pair prefix is added automatically
+when a log call names its pair, so lines from different pairs interleaving
+in a busy log stay attributable.

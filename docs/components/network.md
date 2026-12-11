@@ -1,44 +1,39 @@
-# Network — `backend/network.py`
+# Network gate — `backend/network.py`
 
-The availability gate and the route-restored listener.
+Two small pieces that keep syncs from running into a dead network, and make
+sure deferred syncs don't wait longer than they must.
 
-## Gate — `available()`
+## The availability check
 
-True when the kernel routing table carries a default route (`/proc/net/route`,
-Destination `00000000`). The sync engine checks it before every batch: with no
-network the pending scopes are deferred (logged, kept pending) instead of
-spawning nextcloudcmd runs that would fail.
+A sync only runs when the device has a network path out: the kernel routing
+table carries a default route (`0.0.0.0/0`). Without one — Wi-Fi off, out
+of range, cable unplugged — the engine defers the pending scopes instead of
+spawning `nextcloudcmd` runs that would fail.
 
-Design notes:
+Two clarifications:
 
-- The gate checks the DEVICE's network path, not the server's health: a
-  sync that fails against a reachable-but-down server is a failure (logged,
-  notified), not a deferral.
-- Fail-open: an unreadable routing table never blocks syncs — the sync
-  itself fails loudly if the network is really down. IPv4 only.
-- The gate itself uses no sockets, no DNS, no subprocess: a plain file
-  read, cheap enough to run before every batch.
-- Deferred scopes stay in `engine.pending` with their request-time
-  snapshots; a later request for the same scope finds them pending and the
-  worker restarts on them.
+- The check is **fail-open**: an unreadable routing table must not block
+  syncs. If the network is really down, the sync itself fails loudly — that
+  is a failure, not a deferral.
+- It checks the **device's** network, not the server's health. A server
+  that is down while the network is up is a normal sync failure.
 
-## Route listener — `RouteListener`
+## Catching the network's return (`RouteListener`)
 
-Without it, deferred scopes wait for the next request — up to a full
-periodic interval. On resume that is the common case: the CLOCK_BOOTTIME
-catch-up fires within milliseconds of wakeup, while Wi-Fi reassociates over
-the next seconds, so the catch-up would idle until the next tick.
+Deferred scopes would otherwise wait for the next request — which after a
+resume could be a long periodic tick while Wi-Fi reassociates. The route
+listener closes that gap: it subscribes to the kernel's routing-table
+change notifications (a NETLINK_ROUTE socket on the IPv4 route multicast
+group) and wakes the event loop on every change.
 
-- One `NETLINK_ROUTE` socket bound to the `RTMGRP_IPV4_ROUTE` multicast
-  group, registered with `loop.add_reader`; the loop does zero work between
-  notifications — event-driven, no polling.
-- Every notification drains the socket, then re-checks the default route:
-  the event is only a wakeup, the routing table stays the source of truth.
-  With a default route present, `engine.maybe_run()` resumes the deferred
-  scopes at once — the game gate included, so a running game still holds
-  them back.
-- Creation or bind failure degrades to the request-driven retry: one
-  warning log, no fd, syncs unaffected.
-- `stop()` on unload (reverse construction order) removes the reader and
-  closes the socket; the suite's clean-unload fd assertions count it via
-  the `netlink_fd(plugin)` helper.
+Each notification is only a wakeup: the socket is drained and the routing
+table is re-checked — it stays the source of truth. Once the default route
+is back, the engine's `maybe_run()` picks the pending scopes up (the game
+gate included).
+
+This is what makes a resume catch-up run the moment Wi-Fi returns instead
+of idling until the next tick. Event-driven, no polling.
+
+If the socket cannot be created (permissions, exotic setup), the listener
+degrades to the request-driven retry: one warning log, no file descriptor,
+syncs unaffected.

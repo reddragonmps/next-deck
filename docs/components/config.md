@@ -1,40 +1,52 @@
 # Config — `backend/config.py`
 
-Validation and atomic persistence of `config.json` (settings dir, mode
-0600). The single validation point: every persisting RPC builds a candidate
-dict and lets `ConfigStore.save()` validate here, so memory is only
-committed after validation passes.
+Settings validation and storage. One file on disk
+(`config.json` in the plugin's settings directory), one validation function,
+one write path.
 
-## Schema
+## What the settings mean
 
-| Key | Type | Rules |
+| Setting | Default | Meaning |
 | --- | --- | --- |
-| `user` | str | non-empty |
-| `password` | str | may be empty (kept from the saved config by `save_config`) |
-| `url` | str | `http(s)://host`, no trailing `/`, **no `/remote/...` endpoint** — `nextcloudcmd` appends the WebDAV endpoint itself and would double-append |
-| `sync_interval_value` / `sync_interval_unit` | int + `"s"\|"m"\|"h"` | whole number; 0 disables periodic sync, otherwise ≥ 30 s total |
-| `watch_changes` | bool | default true |
-| `follow_symlinks` | bool | default false — directory symlinks get their own sync runs against the matching cloud subfolder (symlinks.md) |
-| `sync_on_boot` | bool | default true — request one sync of every complete pair when the plugin loads |
-| `sync_on_wake` | bool | default true — request one sync of every complete pair when the device wakes from suspend (scheduler.md) |
-| `pause_sync_on_game` | bool | default true — defer syncs while a game is running (sync-engine.md, frontend.md) |
-| `pairs` | list | unique non-empty `name`; `local` absolute (or `""` = not filled in yet); `remote_path` starts with `/` (or `""`) |
+| `user`, `password`, `url` | empty | Nextcloud account: username, password, server address (e.g. `https://cloud.example.com` — no `/remote/...` path, no trailing slash). |
+| `sync_interval_value` + `sync_interval_unit` | 15 m | How often the periodic sync runs. Unit is s/m/h; 0 disables the periodic sync. Minimum 30 seconds. |
+| `watch_changes` | on | Watch the folders for changes and sync as they happen ("sync on directory change"). |
+| `follow_symlinks` | off | Interpret directory symlinks inside a pair: each link's real target gets its own sync run. |
+| `sync_on_boot` | on | Sync every complete pair when the plugin loads. |
+| `sync_on_wake` | on | Sync after the device resumes from suspend. |
+| `pause_sync_on_game` | on | Hold syncs while a game is running; run them as a catch-up when it exits. |
+| `pairs` | empty | The list of folder pairs: `{name, local, remote_path}`. |
 
-Unknown keys are ignored (forward compatible). Validated local paths are
-canonicalised with `os.path.realpath` so containment checks, shared-ancestor
-dedup and the sync cwd all operate in one namespace.
+A pair is "complete" once it has a local directory; incomplete pairs are
+skipped (with a log line) by bulk triggers rather than failing.
 
-`validate_config` returns a normalised copy or raises `ConfigError`
-(user-facing: the message surfaces as a frontend toast).
+## Validation
 
-## ConfigStore
+`validate_config` is the single validation point. Rules worth knowing:
 
-- `load()` — stored config, or defaults on a fresh install. A corrupt file
-  is quarantined next to it (`config.json.corrupt-<timestamp>`) so a bad
-  write can never brick plugin startup; defaults are used and the event is
-  logged to the host.
-- `save(cfg)` — validate (raising before touching the filesystem on invalid
-  input), then write atomically: `mkstemp` in the target directory, JSON
-  dump, `fsync`, `chmod 0600`, `os.replace`. On any failure the temp file is
-  unlinked. Returns the clean validated config — callers assign it to their
-  in-memory state only after this returns.
+- user and URL are required; the URL must be `http(s)://host`, must not end
+  with `/`, and must not contain a `/remote/...` endpoint (the plugin builds
+  the WebDAV URL itself).
+- Pair names must be unique; local paths must be absolute (stored resolved,
+  so symlinks in the path are settled once at save time); remote paths must
+  start with `/`.
+- Unknown keys are ignored, so a config written by a future version doesn't
+  break an older plugin.
+- Error messages are user-facing: they surface as toasts in the UI.
+
+## Storage
+
+- Writes are atomic: a temp file in the same directory, `fsync`, then
+  `os.replace`. A crash mid-write can never leave a half-written config.
+- The file is mode 0600 — it contains the password.
+- On load, a corrupt or unreadable file is moved aside
+  (`config.json.corrupt-<timestamp>`) and defaults are used, so a bad write
+  can never brick plugin startup.
+
+## Where the defaults live
+
+The default values have exactly one code source: `_default_config()` (the
+validation loop reads it). The same numbers are mirrored in the user-facing
+docs (the root README, this doc) and in the test helper `make_config` in
+`dev/test_backend.py`. If a default is ever flipped, all of them must move
+together.

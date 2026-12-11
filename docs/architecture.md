@@ -1,168 +1,117 @@
-# Architecture
+# Architecture — the big picture
 
-Next Deck is a Decky plugin that syncs local folders with a Nextcloud server
-using `nextcloudcmd` (the Nextcloud desktop client's CLI). Syncs are manual,
-at boot (plugin load), on device wake (resume from suspend), periodic, or
-driven by filesystem changes (inotify) — and they only run when the network
-is available and no game is running (the pause toggle, on by default).
+## What Next Deck is
 
-## Runtime model
+A Decky plugin that keeps local folders in sync with a Nextcloud server.
+You tell it which local folders go with which cloud folders (those are
+"pairs"), and from then on it syncs them for you — when you ask, on a
+schedule, when the device wakes up, at boot, or the moment files change.
 
-Two halves, one plugin:
+The syncing itself is not done by this plugin. It is done by
+`nextcloudcmd`, the official Nextcloud command-line client. Next Deck is
+everything around it:
 
-- **Frontend** (`src/`, TypeScript/React): the UI in the Steam client's
-  Quick Access Menu. Built by rollup into `dist/index.js`. The loader
-  renders a plugin's content only while it is the active plugin —
-  `alwaysRender` keeps the active plugin's content mounted while the QAM
-  popup is hidden, not across plugin switches. Background listeners
-  (game-session tracking, sync toasts) therefore live at plugin scope:
-  started in the `definePlugin` callback, stopped in `onDismount`.
-- **Backend** (`main.py` + `backend/`, Python 3): the sync machinery. On
-  ArmadaOS the loader (Decky Loader v3.3.1 via homebrew's PluginLoader)
-  spawns each plugin's `main.py` as its own OS process (forkserver child,
-  titled `Next Deck (<plugin path>)`). The process is the plugin's backend:
-  an asyncio event loop with the engine worker, watcher reader, scheduler
-  timer, netlink route reader and RPC handlers. Nothing else persistent is
-  spawned — `nextcloudcmd` runs only during a sync and is killed when it
-  ends or the plugin unloads.
+- **when** to run a sync,
+- **what** actually needs syncing (and what can be skipped),
+- **what to tell the user** about it.
 
-The two halves talk over decky's RPC (`callable` in `src/backend.ts`) and
-events (`nextdeck/status`, `nextdeck/synced`, `nextdeck/conflicts`,
-`nextdeck/logs_updated`).
+## The two halves
 
-## Data flow
+**Backend** (`main.py` + `backend/`) — Python, running inside the Decky
+loader. One event loop (asyncio) runs everything: the file watcher, the
+timers, the network checks and the sync engine itself. Design rules the
+whole backend follows:
 
-```
- UI (React)                      Backend (asyncio loop)
- ----------                      ---------------------
- get_state()    ───────────────▶  config + status + home_dir
- sync_now()     ───────────────▶  engine.request(all complete pairs)
- update_pair()  ───────────────▶  config save + watcher rebuild
- browse_remote()───────────────▶  PROPFIND depth 1 (executor thread)
- get_conflicts()────────────────▶  pending conflicted files
- resolve_conflicts()───────────▶  keep-local / keep-cloud + re-sync
-                                 plugin load ──▶ engine.request(...) (boot sync)
-                                 scheduler timer ──▶ engine.request(...)
-                                 wake timer ──▶ engine.request(...) (resume)
-                                 set_game_running RPC ◀── Steam lifetime events
-                                 inotify fd ──▶ scopes ──▶ engine
- dist/index.js ◀───────────────  nextdeck/status, nextdeck/synced,
-                                 nextdeck/conflicts, nextdeck/logs_updated
-```
+- Standard library only, no third-party packages.
+- The only external program it ever starts is `nextcloudcmd` itself.
+- Credentials travel through the environment, never through command-line
+  arguments or log lines.
+- Event-driven, no polling loops — the one exception is a cheap 10-second
+  check that detects device wake-ups.
 
-### Sync pipeline
+**Frontend** (`src/`) — the React UI you see in the Decky menu: three tabs
+(Sync, Folders, Config), dialogs for conflicts and folder picking, the log
+viewer, and the toasts. It talks to the backend through a small set of
+remote calls. See [frontend.md](components/frontend.md).
 
-1. A trigger produces **scopes**: a pair name (whole pair) or a
-   `("link", pair, rel)` tuple (one directory symlink's target). Triggers:
-   the user (Sync tab), plugin load (boot sync), the scheduler (periodic),
-   the watcher (file changes). Manual, boot and periodic requests include
-   the pair's directory symlinks (`link_runs`); a watcher-driven pair scope
-   is tree-only — symlinks sync when their own target changed (a link
-   scope) or on the next full request.
-2. `SyncEngine.request()` snapshots the pair rows and hands them to
-   `maybe_run()`, which starts the worker task only when none runs and the
-   gates allow — no queue, no lock, no wakeup event.
-3. Before each batch the worker checks the network (a default route in the
-   kernel routing table — `backend/network.py`) and the game gate (the
-   frontend's `set_game_running` pushes, toggle `pause_sync_on_game`). With
-   no network, or with a game running while the toggle is on, the pending
-   scopes are deferred: logged, kept pending, and run later — by the next
-   request (watcher event, periodic tick, Sync Now) or by the game-exit
-   push, which runs the catch-up at once.
-4. The worker runs scopes in config order. Every scope probes the cloud
-   root first — the pair root's etag (propagated upward by Nextcloud from
-   everything under the pair) against the baseline from the last sync. A
-   full pair scope gates on the probe: the tree runs only when it moved
-   (or the pair is dirty / uncovered), and each symlink's cloud folder is
-   probed only when the root moved — quiet links are decided on their
-   dirty mark and baseline alone. A watcher-driven scope is dirty by
-   definition and always runs; its probe only feeds the both-sides check
-   (cloud moved + locally dirty → the sync may create conflicted copies,
-   warned). Scopes unchanged on both sides are skipped. What survives
-   runs: `nextcloudcmd` once for the whole tree and the decided directory
-   symlinks (the client ignores symlinks; see symlinks.md), all at once —
-   the server queues what it cannot process concurrently. Several dirty
-   links of one pair in the same watcher batch fan out concurrently (a
-   link group); a lone link scope runs alone.
-5. Each run is one `nextcloudcmd` subprocess from a single call site, with
-   credentials in the environment, output pumped into the log ring, a 6 h
-   timeout, and process-group kill escalation (SIGTERM → 10 s → SIGKILL).
-6. After every successful run the source tree is scanned for the
-   conflicted copies the client leaves behind when a file changed on both
-   sides; new ones update `status.conflicts` and raise
-   `nextdeck/conflicts` — the user chooses keep-local or keep-cloud per
-   file (conflicts.md).
-7. When the worker's queue empties, `nextdeck/synced` ({pair, ok}) is
-   pushed once per pair that ran this cycle — the frontend toasts one
-   notification per synced pair, not per scope.
-8. Status (`state`, `current_pair`, `queued`, `last_sync_at`, `watcher`,
-   `gaming`, `conflicts`) is pushed to the frontend as an event after
-   every change.
+## The pieces
 
-### Watch pipeline and the echo model
+| Piece | One-line job | Doc |
+| --- | --- | --- |
+| Plugin entry (`main.py`) | Wires everything together; the UI's doorway | [plugin-entry.md](components/plugin-entry.md) |
+| Config | Validates and stores settings | [config.md](components/config.md) |
+| Sync engine | Queues and runs syncs; the decision maker | [sync-engine.md](components/sync-engine.md) |
+| Watcher | Notices file changes via inotify | [watcher.md](components/watcher.md) |
+| Scheduler | Periodic sync + wake detection | [scheduler.md](components/scheduler.md) |
+| Network gate | "Is there a network right now?" | [network.md](components/network.md) |
+| WebDAV client | Asks the server about folders directly | [webdav.md](components/webdav.md) |
+| Conflicts | Both-sides changes, keep-local/keep-cloud | [conflicts.md](components/conflicts.md) |
+| Log ring | The in-app log viewer's memory | [log-ring.md](components/log-ring.md) |
 
-The watcher routes inotify events to scopes: changes in a pair's real tree →
-the pair name; changes inside a directory symlink's target → that link's
-tuple. The engine must not re-sync what a sync itself wrote:
+## The journey of one sync
 
-- Scopes matching the run in flight are **echoes**, not external changes —
-  for a concurrent link group, every scope of the group (`_echo_group`).
-- After each run (or each link group) the worker drains the inotify queue
-  while the run's scopes still route events to the echo set.
-- Echoes get exactly **one** re-check after the batch; during that re-check
-  their own echoes are ignored (`echo_guard`), so the loop can never spin.
-  An echoed pair scope re-checks tree-only — its links already ran, and
-  link-target changes come back as their own link-scope echoes.
+Every trigger — pressing **Sync Now**, the periodic timer, a wake-up, boot,
+or a file change — follows the same path:
 
-Non-echo changes land in `_settling` and settle through one shared 5 s debounce
-timer before being requested. The watcher drops contentless close-writes first
-(a per-path content hash tells "closed with unchanged bytes" from a real
-change), so a game session with unchanged saves costs no sync (watcher.md).
+1. **The request lands in a queue.** Each thing to sync is called a
+   *scope*: usually a whole pair ("sync the *Emu Saves* folder"), or a
+   single symlink inside a pair when only that symlink's target changed.
+   The queue de-duplicates: asking twice for the same scope is one entry.
 
-## Lifecycle
+2. **Two gates decide whether to run now.** Is there a network? Is a game
+   running (and is "pause sync during gameplay" on)? If either blocks, the
+   scopes wait in the queue instead of starting runs that would fail or
+   disturb the game. When the network comes back or the game exits, the
+   waiting scopes run automatically.
 
-Start order: engine → watcher → scheduler → wake detector → route
-listener, then the boot sync (when enabled and the config is usable). Stop
-order is reversed. Unload kills any running sync process group first, so no
-`nextcloudcmd` (or flatpak bwrap) survives a plugin unload.
+3. **One worker, one scope at a time.** A single background worker drains
+   the queue. No two syncs of the same pair ever overlap.
 
-Periodic ticks are armed on `CLOCK_BOOTTIME` (a timerfd), so the schedule
-stays wall-clock accurate across suspend and a sync missed while asleep fires
-as one catch-up on resume. The same clock arms the wake detector: a second
-timerfd compares the kernel's accumulated suspend time on every fire and
-requests a sync when the device resumed (scheduler.md).
+4. **Before running, ask the server.** Nextcloud gives every folder an
+   *etag* — a fingerprint that changes whenever anything under the folder
+   changes (even in subfolders, because it propagates upward). The engine
+   asks for the fingerprint of the cloud folder and compares it with what
+   it recorded after the last sync. Nothing changed on the server, nothing
+   changed locally, and the watcher is fully covering the folder? Skip —
+   no run, no noise. This is why a periodic pass on a quiet system costs
+   one tiny HTTP request per pair instead of a full sync.
 
-First-boot log lines (host log / Show Logs dialog), in order:
-`plugin loaded (uid=... user=...)` → `using nextcloudcmd argv: ...` →
-`inotify limits: ...` → `periodic sync: interval set to ...` →
-`sync on wake: ...` → `sync on boot: ...` (when enabled).
+5. **Run it.** `nextcloudcmd` is started for the folder (and, for symlinks,
+   for each changed link target — those run in parallel). Its output goes
+   into the log ring.
 
-## Config
+6. **After the run, record the new state.** The engine asks the server for
+   the folder's etag *again* — this time it's the state the run left
+   behind — and stores it. That stored value is what the *next* pass
+   compares against. It also scans the folder for conflict files (see
+   below).
 
-`backend/config.py` is the single validation point. Every persisting RPC
-builds a candidate dict and lets `ConfigStore.save()` validate before any
-filesystem write; callers commit in-memory config only after a successful
-save. Writes are atomic (tmp + `os.replace`), mode 0600; a corrupt file is
-quarantined next to it so startup can never brick.
+7. **Tell the user — or don't.** Each pair gets at most one toast per
+   cycle. A pair whose syncs provably had nothing to do stays silent, and
+   a pair that just produced conflicts stays silent too (the conflict
+   dialog is its notification). Details in
+   [sync-engine.md](components/sync-engine.md).
 
-## Security model
+## Conflicts in one paragraph
 
-- Credentials: saved in config (0600), passed to `nextcloudcmd` via
-  `NC_USER`/`NC_PASSWORD` environment variables — never argv, never log
-  lines. The WebDAV client puts them in the auth header only.
-- The password never crosses the RPC boundary: the frontend sees
-  `password_set` only; an empty password field on save keeps the saved one.
-- TLS: the backend may run from a frozen bundle whose OpenSSL default CA
-  paths are wrong, so the host CA store is located explicitly
-  (webdav.md).
-- `libc` is loaded by soname (`libc.so.6`), never `find_library` (which can
-  spawn `ldconfig` at plugin load).
-- Sync runs are reniced (nice 10) to stay below the game's priority.
+If the same file changed on the server *and* locally since the last sync,
+`nextcloudcmd` resolves it itself: the server version keeps the original
+name, and your local version is saved beside it as
+`"name (conflicted copy ...)"`. The plugin notices these files after every
+run and asks you: **keep local** (your version gets renamed back over the
+downloaded one and uploaded on the next sync) or **keep cloud** (the
+conflicted copy is deleted). See [conflicts.md](components/conflicts.md).
 
-## Hard rules (enforced by dev/test_backend.py)
+## Symlinks in one paragraph
 
-- Backend never imports `threading`; no `time.sleep`/`asyncio.sleep`
-  polling loops.
-- Exactly one `create_subprocess_exec` call site (the sync engine); no
-  `os.system`, no `Popen`.
-- Frontend contains no `setTimeout`/`setInterval` — event-driven only.
+`nextcloudcmd` ignores symlinks inside a synced tree. So when **Follow
+symlinks** is on, the plugin interprets them itself: every directory
+symlink gets its own sync run, with its real target folder synced to the
+matching cloud subfolder. Only changed links sync; the rest are skipped by
+the same etag check as everything else. See [symlinks.md](components/symlinks.md).
+
+## Where to go next
+
+- Curious about the skip/toast decision rules? [sync-engine.md](components/sync-engine.md)
+- Wondering why a game session didn't trigger a sync? [watcher.md](components/watcher.md) and the game gate in [sync-engine.md](components/sync-engine.md)
+- Debugging on the device? [log-ring.md](components/log-ring.md) explains where log lines live.

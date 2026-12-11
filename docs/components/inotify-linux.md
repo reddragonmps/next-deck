@@ -1,25 +1,31 @@
 # inotify binding — `backend/inotify_linux.py`
 
-inotify(7) via ctypes. `libc` is loaded by soname (`libc.so.6`), never
-`find_library` — that can spawn `ldconfig` at plugin load, which the
-backend must never do.
+The thinnest possible binding to Linux's inotify(7) API — about 70 lines of
+ctypes. All the watching *policy* lives in [watcher.md](watcher.md); this
+file is only the pipe to the kernel.
 
-## Why ctypes
+## What it exposes
 
-No raw syscall numbers and no third-party deps: the `struct inotify_event`
-layout is a fixed kernel ABI on every arch, so a small `struct.Struct`
-(`iIII` — wd, mask, cookie, len) parses events portably.
+One class, `Inotify`:
 
-## Surface
+- `__init__` — `inotify_init1(O_NONBLOCK | O_CLOEXEC)`: the watch
+  descriptor, non-blocking so the event loop can poll it, close-on-exec so
+  no spawned process ever inherits it.
+- `add_watch(path, mask)` / `rm_watch(wd)` — watch a directory, stop
+  watching it. Returns/handles the kernel's watch descriptor.
+- `read()` — drain every queued event without blocking: `[(wd, mask,
+  name), ...]`. Events are unpacked from the kernel's fixed binary struct
+  (watch descriptor, event mask, cookie, name length, name).
 
-- Event-mask constants (`IN_MODIFY` … `IN_ISDIR`) used by the watcher.
-- `Inotify()` — `inotify_init1(O_NONBLOCK | O_CLOEXEC)`
-  (`IN_NONBLOCK == O_NONBLOCK` and `IN_CLOEXEC == O_CLOEXEC` on Linux).
-  Negative returns raise `OSError` with the real errno.
-- `add_watch(path, mask)` → wd; `rm_watch(wd)` (EINVAL if the kernel
-  already dropped it is fine — the watcher treats removals as idempotent).
-- `read()` — all queued events without blocking: loops `os.read` on the fd
-  until `BlockingIOError`, unpacking each event header + NUL-padded name
-  into `(wd, mask, name)` tuples. The watcher's loop reader calls this.
-- The dev smoke test (`dev/smoke_inotify.py`) asserts the soname by spying
-  on `ctypes.CDLL` — the binding itself carries no test hook.
+## Two deliberate choices
+
+- **libc is loaded by soname** (`ctypes.CDLL("libc.so.6")`), never via
+  `ctypes.util.find_library` — that helper can spawn `ldconfig` at plugin
+  load, which is exactly the kind of surprise a plugin shouldn't cause.
+- **No raw syscall numbers.** The inotify event struct is a fixed kernel
+  ABI on every architecture, so struct unpacking is portable; syscall
+  numbers are not.
+
+Error handling converts negative returns into `OSError` with the kernel's
+errno message, carrying the path that failed — so a failed watch says
+*which* directory.

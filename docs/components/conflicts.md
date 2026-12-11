@@ -1,72 +1,58 @@
 # Conflicts — `backend/conflicts.py`
 
-What happens when the same file changed on the server AND locally, and how
-the user's choice is applied.
+What happens when the same file changed on the server *and* locally since
+the last sync, and how the user's decision is applied.
 
-## What the client does
+## What the client does (and why the plugin gets involved)
 
-`nextcloudcmd` auto-resolves both-sides changes inside its discovery pass:
-the server version takes the original filename, the local version is
-renamed to `"<name> (conflicted copy [user ]yyyy-MM-dd hhmmss)<ext>"`
-(the marker is a literal, not localized), and the run still exits 0 — a
-plugin that only read the exit code would report plain success while
-conflicted copies silently accumulate. There is no direction-control flag
-and no pre-run signal to offer a choice: the resolution happens before the
-plugin can see anything. So the engine detects the renamed files after
-every successful run and offers the choice then.
+`nextcloudcmd` resolves such conflicts on its own, quietly:
 
-## Pinning the client's exclude rule
+- the **server version keeps the original filename**,
+- the **local version is renamed** to
+  `"<name> (conflicted copy [user ]yyyy-MM-dd hhmmss)<ext>"`,
+- and the run still exits 0 — a conflict is not a failure.
 
-Every run is pinned with `OWNCLOUD_UPLOAD_CONFLICT_FILES=0` in its
-environment (`_spawn_sync`): the client's own capability check then keeps
-conflicted copies out of the upload queue. Resolution stays local —
-keep-local is one re-sync — and the server never accumulates duplicate
-save versions from conflicts.
+So the plugin watches for these renamed files after every successful run
+and turns them into a user decision: **keep-local** or **keep-cloud**. The
+client never uploads the conflicted copies (the run sets its exclude rule),
+so there is exactly one copy of each version on disk until the user chooses.
 
 ## Detection
 
-After every successful tree run and every successful link run, the
-engine scans the run's source tree (`conflicts.scan_conflicts`: root-
-relative paths of files whose basename carries a conflict marker —
-`(conflicted copy` or the legacy `_conflict-`; symlinks are never
-followed, unreadable directories skipped). New files are registered in
-`_conflicts` — keyed `(pair, rel, path)`, value the source root — and
-only new detections warn + notify:
+After each run, the folder the run touched is scanned for files whose name
+carries a conflict marker (`(conflicted copy` or `_conflict-` — the same
+test the client uses). New finds are registered and the UI is notified once
+per detection batch with the total pending count; unresolved conflicts are
+re-checked by later runs of the same folder. The scan never follows
+symlinks and skips unreadable directories.
 
-- a warning log line (how many conflicted files, which scope),
-- `status["conflicts"]` — the sorted list of `{pair, rel, path}`,
-  re-emitted through `emit_status`,
-- `nextdeck/conflicts` (`{"count": <total pending>}`) — the frontend
-  toasts it once per detection batch.
+## The two choices
 
-Unresolved conflicts are re-detected by later runs of the same scope
-(already-registered keys stay quiet). The registry survives
-`invalidate_sync_state()` — conflict files are real files on disk, and a
-config change does not resolve them.
+**Keep cloud** — delete the conflicted copy. The server version already
+occupies the original name, so nothing else is needed. Silent, as it
+should be: the user chose what was already there.
 
-The watcher filters conflict names by event (`conflicts.is_conflict_name`
-— the same test the client applies): a conflicted copy never dirties a
-scope, so it can never trigger a sync on its own (watcher.md).
+**Keep local** — rename the conflicted copy back over the downloaded
+version and touch it (update its timestamp). The next sync now sees a local
+change and uploads the user's version. The resolution also dirty-marks the
+scope itself, because the rename's watcher events can be swallowed while
+the sync worker is active on that scope — without the mark, the upload
+would run but report the cycle empty, i.e. silently, without its toast.
 
-## Resolution
+If the conflicted copy was deleted outside the dialog before the decision
+arrives, the entry is dropped and reported resolved — there is nothing left
+to keep or discard.
 
-`resolve_conflicts(decisions)` (RPC, one decision per file) applies each
-via `conflicts.resolve`; the RPC validates every decision (pair str, rel
-str or null, path str, keep local|cloud) and keeps `rel`/`path` inside
-the pair folder — relative, no `..` segments (`conflicts.is_relative_safe`):
+## Safety
 
-- **keep-cloud** — delete the conflicted copy; the server version already
-  occupies the original filename, so nothing else is needed.
-- **keep-local** — rename the copy back over the downloaded version
-  (`base_path` strips the rightmost conflict tag — a port of the client's
-  `conflictFileBaseNameFromPattern`), touch it, and re-request the scope
-  (the pair, or the link tuple), so the next run sees a local change and
-  uploads the local version.
+Decisions arrive from the UI as `{pair, rel, path, keep}`. Before anything
+touches the disk, the paths are validated: relative, inside the pair's
+tree, no `..` segments — a decision can never escape its folder.
 
-A decision for a conflict that is never detected is ignored; a conflicted
-copy that vanished from disk (deleted outside the dialog) drops its
-entry and reports resolved — there is nothing left to keep or discard,
-and the entry could never clear otherwise. Filesystem errors come back as
-`failed` entries with the error message and stay pending. The frontend
-renders the pending list as a dialog with two buttons per file
-(frontend.md / ConflictModal).
+## The both-sides warning
+
+Conflicts are usually preceded by a warning: before a run, if the server
+moved since the last sync *and* the local side changed too, the engine logs
+"changed on the server and locally since the last sync; the sync may
+create conflicted copies". Warning only — the skip decisions never read
+it; it exists so the user can connect the dots afterwards.

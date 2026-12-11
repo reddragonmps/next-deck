@@ -1,70 +1,69 @@
 # Plugin entry — `main.py`
 
-The decky plugin backend: lifecycle, RPC surface, component wiring. Stdlib
-only. decky-loader loads this file by path, so the plugin directory is not
-guaranteed importable — the module prepends its own directory to `sys.path`
-before importing the `backend` package, which works either way.
+`main.py` is the plugin's front door. It contains one class, `Plugin`, which
+Decky instantiates when the plugin loads. It deliberately contains almost no
+logic of its own: it creates the components (engine, watcher, scheduler,
+wake detector, network listener, log ring), wires them together, and exposes
+the calls the UI can make.
 
-## Lifecycle
+## Startup (`_main`)
 
-`Plugin._main()` (called by the loader):
+When the plugin loads, in order:
 
-1. Grabs the running loop.
-2. Ensures the settings dir, builds the `LogBuffer` and `ConfigStore`
-   (settings dir + `config.json`), loads config, initialises the status dict.
-3. Resolves the current uid/username for the load log line.
-4. Starts components in order: `SyncEngine` → `InotifyWatcher` →
-   `Scheduler` → `WakeSync` → `network.RouteListener`.
-5. Fires the boot sync (`_sync_on_boot`) when `sync_on_boot` is enabled and
-   the config is usable — a server URL is set and at least one pair has a
-   local directory. It requests every complete pair, the same set `sync_now`
-   would; an unconfigured or pair-less config skips it silently.
+1. Make sure the settings directory exists and load the config (defaults on
+   a fresh install).
+2. Create the log ring and log "plugin loaded".
+3. Start the components: sync engine, watcher, periodic scheduler, wake
+   detector, network route listener.
+4. If "sync on boot" is on and there is at least one complete pair, request
+   a sync of all of them.
 
-`Plugin._unload()` reverses construction order: route_listener.stop →
-wake.stop → scheduler.stop → watcher.stop → engine.stop (kills any running
-sync process group) → host log line. Every task, reader and fd is left at
-zero.
+Shutdown (`_unload`) reverses that order: network listener, wake detector,
+scheduler, watcher, engine, log ring. Everything is stopped cleanly — no
+task, timer or file descriptor is left behind, and any running `nextcloudcmd`
+child is killed.
 
-## RPC surface
+## What the UI can call
 
-All JSON-serializable; `callable` wrappers live in `src/backend.ts`.
+The frontend reaches the backend through these remote calls:
 
-| RPC | Purpose |
+| Call | What it does |
 | --- | --- |
-| `get_state` | Deep-copied config (password stripped, `password_set` added) + status + `home_dir` (`os.path.expanduser("~")`, used by the frontend for the local picker's start path and `~` display) |
-| `sync_now` | Request every complete pair (worker restores config order) |
-| `set_game_running(running)` | Frontend game-session signal (Steam lifetime notifications via `src/lib/gameSessions.ts`) pushed as running/not; feeds the engine's game gate |
-| `add_pair` / `update_pair` / `remove_pair` | Pair-row CRUD; a changed name or local path swaps the watch tree; update/remove also drop the etag baselines |
-| `save_config` | Validate → atomic write → hot-swap: re-probe binary, forget MKCOL cache, drop the etag baselines (`engine.invalidate_sync_state`), resume deferred scopes if the gates now allow (`engine.maybe_run`), restart scheduler and wake detector, rebuild watcher if pairs, `watch_changes` or `follow_symlinks` changed, emit status |
-| `get_logs(since)` | Log-ring window: `{end, lines}` |
-| `set_log_stream(enabled)` | Gate the logs_updated pings on an open viewer |
-| `browse_remote(path)` | Depth-1 WebDAV listing for the cloud folder picker; runs in the executor (urllib blocks); requires saved user/password/URL |
-| `get_conflicts` | The pending conflicted files (`status["conflicts"]`) for the resolve dialog |
-| `resolve_conflicts(decisions)` | Apply keep-local / keep-cloud per file; each decision validated (pair str, rel str or null, path str, keep local\|cloud; rel/path must stay inside the pair — relative, no `..` segments); returns `{resolved, failed}` — filesystem errors stay pending and are reported |
+| `get_state` | Config + status snapshot for the initial render. The password never leaves the backend — the UI only sees `password_set`. |
+| `save_config` | Validate, persist and hot-apply new settings (see below). |
+| `sync_now` | Request a sync of every complete pair. |
+| `get_conflicts` / `resolve_conflicts` | List pending conflicts; apply keep-local / keep-cloud decisions (validated: paths must stay inside the pair folder). |
+| `add_pair` / `update_pair` / `remove_pair` | Manage the pair list. Editing a pair's name or local path rebuilds that pair's watch tree; any pair change drops only *that pair's* skip state, so the other pairs don't needlessly re-sync. |
+| `browse_remote` | List one level of a cloud folder (directories only) for the folder picker. |
+| `get_logs` / `set_log_stream` | Serve the log ring; the UI opens/closes the stream so pings only flow while the viewer is open. |
+| `set_game_running` | The UI tells the backend a game started/exited (it tracks Steam's own notifications); this feeds the engine's game gate. |
 
-## Events
+## Two single points of truth
 
-- `nextdeck/status` — status snapshot pushed by `emit_status()`.
-- `nextdeck/synced` — {pair, ok} pushed by `notify_synced()` once per pair
-  per sync cycle (the cycle's scopes aggregate; ok False when any of the
-  pair's runs failed); the frontend toasts it.
-- `nextdeck/conflicts` — {count} total pending, pushed by
-  `notify_conflicts()` after every conflict-detection batch; the frontend
-  toasts it and the Sync tab shows the resolve button (conflicts.md).
-- `nextdeck/logs_updated` — emitted by the log ring (see log-ring.md).
+**Status.** The UI's status line (state, current pair, queued count, watcher,
+gaming, conflicts) is written through exactly one method, `set_status`, which
+merges the new fields and pushes the whole snapshot to the UI as a
+`nextdeck/status` event. Components never mutate the status dict directly.
 
-## Routing points
+**Config.** Every settings change goes through `_commit_config`: the config
+is deep-copied, the change is applied to the copy, the copy is validated and
+written to disk, and only then does memory switch to it. An invalid change
+raises before anything is persisted, so the running config can never be
+half-updated.
 
-- `on_fs_change(names)` — watcher → engine.
-- `emit_status()` / `notify_synced(info)` / `notify_conflicts(info)` —
-  frontend events through the package-level `emit()` helper (loop-guarded,
-  dropped when unloading).
+## What `save_config` re-does
 
-## Notes
+Saving settings is not just a file write — depending on what changed, the
+plugin also:
 
-- `update_pair` accepts only `name`/`local`/`remote_path` keys; pair index
-  is strictly validated (bools rejected, range-checked).
-- `save_config` treats an empty password as "keep the saved one" — the
-  frontend can never accidentally wipe it.
-- A missing `nextcloudcmd` is a log line, not a startup error: the plugin
-  stays functional; the failed sync attempt logs the reason.
+- re-probes for the `nextcloudcmd` binary,
+- forgets the session cache of already-created cloud folders (the new config
+  may point at a different server),
+- drops all skip state (a server change may move every cloud path),
+- restarts the periodic timer and the wake detector with the new interval,
+- rebuilds the watch tree if the pairs or the watcher/symlink toggles
+  changed,
+- and requests a sync if anything is now eligible.
+
+An empty password field means "keep the saved one" — the UI never re-sends
+the password.
