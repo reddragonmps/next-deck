@@ -81,13 +81,14 @@ def validate_config(cfg):
     out["sync_interval_value"] = value
     out["sync_interval_unit"] = unit
 
-    for key, default, label in (
-            ("watch_changes", True, "Sync on directory change"),
-            ("follow_symlinks", False, "Follow symlinks"),
-            ("sync_on_boot", True, "Sync on boot"),
-            ("sync_on_wake", True, "Sync on wake"),
-            ("pause_sync_on_game", True, "Pause sync during gameplay")):
-        value = cfg.get(key, default)
+    defaults = _default_config()
+    for key, label in (
+            ("watch_changes", "Sync on directory change"),
+            ("follow_symlinks", "Follow symlinks"),
+            ("sync_on_boot", "Sync on boot"),
+            ("sync_on_wake", "Sync on wake"),
+            ("pause_sync_on_game", "Pause sync during gameplay")):
+        value = cfg.get(key, defaults[key])
         if not isinstance(value, bool):
             raise ConfigError('"{0}" must be a boolean'.format(label))
         out[key] = value

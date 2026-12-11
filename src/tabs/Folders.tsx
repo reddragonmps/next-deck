@@ -4,7 +4,7 @@ import { PanelSection, TextField } from "@decky/ui";
 import { FileSelectionType, openFilePicker } from "@decky/api";
 import { addPair, removePair, updatePair } from "../backend";
 import { t } from "../i18n";
-import { errMsg, toastError } from "../lib/ui";
+import { errMsg, toast } from "../lib/ui";
 import type { Config, Pair } from "../types";
 import { uiIcons } from "../icons";
 import { ArmadaConfirmModal } from "../armada-control/components/ArmadaModalRoot";
@@ -85,12 +85,12 @@ function PairRow({ idx, pair, homeDir, onChanged }: { idx: number; pair: Pair; h
       await updatePair(idx, { local: result.path });
       onChanged();
     } catch (error) {
-      if (errMsg(error) !== "User canceled") toastError(errMsg(error));
+      if (errMsg(error) !== "User canceled") toast(errMsg(error));
     }
   };
 
   const remove = async () => {
-    try { await removePair(idx); onChanged(); } catch (error) { toastError(errMsg(error)); }
+    try { await removePair(idx); onChanged(); } catch (error) { toast(errMsg(error)); }
   };
 
   const confirmRemove = () => {
@@ -112,7 +112,7 @@ function PairRow({ idx, pair, homeDir, onChanged }: { idx: number; pair: Pair; h
         onPick={async (picked) => {
           if (picked !== pair.remote_path) {
             try { await updatePair(idx, { remote_path: picked }); }
-            catch (error) { toastError(errMsg(error)); }
+            catch (error) { toast(errMsg(error)); }
           }
           onChanged();
         }}
@@ -165,7 +165,7 @@ export function FoldersTab({ config, homeDir, onChanged }: { config: Config; hom
       await addPair(name);
       setNewName("");
       onChanged();
-    } catch (error) { toastError(errMsg(error)); }
+    } catch (error) { toast(errMsg(error)); }
   };
 
   return (

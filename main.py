@@ -59,12 +59,16 @@ class Plugin:
 
         self._sync_on_boot()
 
+    def complete_pair_names(self):
+        """The names of the pairs that have a local directory set — the
+        scopes every bulk trigger (boot, periodic, wake, overflow, "Sync
+        now") syncs."""
+        return [p["name"] for p in self.config["pairs"] if p["local"]]
+
     def _sync_on_boot(self):
-        if not self.config["sync_on_boot"]:
+        if not self.config["sync_on_boot"] or not self.config["url"]:
             return
-        if not self.config["url"]:
-            return
-        pairs = [p["name"] for p in self.config["pairs"] if p["local"]]
+        pairs = self.complete_pair_names()
         if not pairs:
             return
         self.log_buffer.log(
@@ -97,8 +101,15 @@ class Plugin:
         """Watcher -> engine routing point."""
         self.engine.on_fs_change(names)
 
-    def emit_status(self):
-        """Push the current status snapshot as nextdeck/status."""
+    def set_status(self, **fields):
+        """Merge status fields and push the snapshot as nextdeck/status.
+
+        Every component updates its fields here instead of re-emitting
+        the snapshot itself; the one exception is the engine stamping
+        last_sync_at directly per successful run (routing that through
+        here would emit a status per run instead of per cycle).
+        """
+        self.status.update(fields)
         emit(self.loop, "nextdeck/status", dict(self.status))
 
     def notify_synced(self, info):
@@ -124,7 +135,7 @@ class Plugin:
 
     async def sync_now(self):
         """Request every complete pair (the worker restores config order)."""
-        self.engine.request(p["name"] for p in self.config["pairs"] if p["local"])
+        self.engine.request(self.complete_pair_names())
 
     async def get_conflicts(self):
         """The pending conflict files (pairs changed on both the server and
@@ -191,7 +202,9 @@ class Plugin:
         new = self.config["pairs"][idx]
         if (new["name"] != old["name"]) or (new["local"] != old["local"]):
             await self.watcher.rebuild()
-        self.engine.invalidate_sync_state()
+        self.engine.invalidate_sync_state(old["name"])
+        if new["name"] != old["name"]:
+            self.engine.invalidate_sync_state(new["name"])
         self.log_buffer.log("pair {!r} updated".format(new["name"]),
                             pair=new["name"], host="info")
 
@@ -200,7 +213,7 @@ class Plugin:
         removed = self.config["pairs"][idx]
         self._commit_config(lambda c: c["pairs"].pop(idx))
         await self.watcher.rebuild()
-        self.engine.invalidate_sync_state()
+        self.engine.invalidate_sync_state(removed["name"])
         self.log_buffer.log("pair {!r} removed".format(removed["name"]),
                             pair=removed["name"], host="info")
 
@@ -228,8 +241,8 @@ class Plugin:
 
         An empty password keeps the saved one. Sequence: persist, re-probe
         the binary, restart the scheduler and the wake detector with the
-        new settings, rebuild the watch tree if pairs/watch_changes
-        changed, emit status.
+        new settings, rebuild the watch tree if pairs, watch_changes or
+        follow_symlinks changed, emit status.
         """
         if isinstance(cfg, dict) and not cfg.get("password"):
             cfg = dict(cfg)
@@ -259,7 +272,7 @@ class Plugin:
                      or clean["follow_symlinks"] != old_follow)):
             await watcher.rebuild()
         self.log_buffer.log("config saved", host="info")
-        self.emit_status()
+        self.set_status()
 
     @staticmethod
     def _pair_signature(pairs):

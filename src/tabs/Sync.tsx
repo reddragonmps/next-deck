@@ -2,7 +2,7 @@ import type { CSSProperties } from "react";
 import { PanelSection } from "@decky/ui";
 import { syncNow } from "../backend";
 import { t } from "../i18n";
-import { formatLastSync, errMsg, toastError } from "../lib/ui";
+import { formatLastSync, errMsg, toast } from "../lib/ui";
 import type { Status } from "../types";
 import { ConflictModal } from "../components/ConflictModal";
 import { LogsModal } from "../components/LogsModal";
@@ -16,7 +16,7 @@ export function SyncTab({ status }: { status: Status }) {
   const syncing = status.state === "syncing";
 
   const onSyncNow = async () => {
-    try { await syncNow(); } catch (error) { toastError(errMsg(error)); }
+    try { await syncNow(); } catch (error) { toast(errMsg(error)); }
   };
 
   return (

@@ -8,7 +8,7 @@ const localeStrings = {
   es,
 } as const satisfies Record<string, Record<TranslationKey, string>>;
 
-export type Locale = keyof typeof localeStrings;
+type Locale = keyof typeof localeStrings;
 
 const availableLocales = Object.keys(localeStrings) as Locale[];
 

@@ -8,17 +8,14 @@ Client-state files (sync journals) and conflict files ("(conflicted copy
 syncing itself, and the engine owns them through detection + the user's
 keep-local / keep-cloud choice, so they never dirty a scope.
 
-Close-write events are additionally filtered by CONTENT: a per-path sha256
-cache tells "the file closed with bytes it already had" (an emulator
-opening a save without writing) from a real change — the former never
-dirty-marks a scope, so a game session with unchanged saves costs no sync.
-The filter is content-exact and fails safe (uncached, unreadable or
-oversized files always dirty-mark): it can only ever drop verified-no-op
-events, never a change.
+Close-writes are deliberately NOT watched: a file closed without a byte
+written is not a change (an emulator opening its saves at launch), and a
+real write fires IN_MODIFY, which dirty-marks on its own — so a game
+session with unchanged saves costs no sync, and nothing ever has to be
+filtered.
 """
 import asyncio
 import errno
-import hashlib
 import os
 
 from backend import conflicts, symlinks
@@ -37,13 +34,11 @@ def inotify_limits():
 
 _WATCH_MASK = (Inotify.IN_CREATE | Inotify.IN_DELETE | Inotify.IN_MOVED_FROM
                | Inotify.IN_MOVED_TO | Inotify.IN_MODIFY | Inotify.IN_ATTRIB
-               | Inotify.IN_CLOSE_WRITE | Inotify.IN_DELETE_SELF
-               | Inotify.IN_MOVE_SELF | Inotify.IN_ONLYDIR | Inotify.IN_DONT_FOLLOW)
+               | Inotify.IN_DELETE_SELF | Inotify.IN_MOVE_SELF
+               | Inotify.IN_ONLYDIR | Inotify.IN_DONT_FOLLOW)
 
 _CLIENT_STATE_PREFIXES = (".nextcloudsync", ".owncloudsync", ".sync_", "._sync_",
                           ".csync_journal.db")
-
-_CONTENT_HASH_MAX = 16 * 1024 * 1024
 
 
 def _is_client_state_file(name):
@@ -68,7 +63,6 @@ class InotifyWatcher:
         self._wds = {}
         self._link_targets = {}
         self._link_wds = {}
-        self._content_cache = {}
         self.available = True
         self._max_watches = None
         self._limit_hit = False
@@ -83,13 +77,13 @@ class InotifyWatcher:
             self.available = False
             log.log("inotify limits unreadable ({}); watcher disabled — "
                     "manual and periodic sync still work".format(exc), host="warning")
-            self._set_watcher_status("unavailable")
+            self._plugin.set_status(watcher="unavailable")
             return
         self._max_watches = max_w
         log.log("inotify limits: max_user_watches={} max_queued_events={}".format(
             max_w, max_q))
         if not self._plugin.config["watch_changes"]:
-            self._set_watcher_status("off")
+            self._plugin.set_status(watcher="off")
             return
         await self._arm()
 
@@ -102,13 +96,12 @@ class InotifyWatcher:
             self.available = False
             log.log("inotify_init1 failed ({}); watcher disabled — "
                     "manual and periodic sync still work".format(exc), host="warning")
-            self._set_watcher_status("unavailable")
+            self._plugin.set_status(watcher="unavailable")
             return
         self._loop.add_reader(self.ino.fd, self._on_readable)
         self._limit_hit = False
         self._link_targets = {}
         self._link_wds = {}
-        self._content_cache = {}
         for pair in self._plugin.config["pairs"]:
             if not pair["local"]:
                 continue
@@ -128,7 +121,8 @@ class InotifyWatcher:
                     "{} directories watched — changes under unwatched dirs wait for "
                     "the next periodic or manual sync".format(
                         self._max_watches, len(self._wds)), host="warning")
-        self._set_watcher_status("on" if self._wds else "off")
+        self._plugin.set_status(
+            watcher="on" if self._wds else "off")
 
     async def _disarm(self):
         """Remove reader + all watches, close the fd."""
@@ -158,7 +152,7 @@ class InotifyWatcher:
         if self.available and self._plugin.config["watch_changes"]:
             await self._arm()
         elif was_armed:
-            self._set_watcher_status("off")
+            self._plugin.set_status(watcher="off")
 
     def _follows_symlinks(self):
         """The Config tab toggle: link targets are watched only when on."""
@@ -271,18 +265,12 @@ class InotifyWatcher:
         return scopes
 
     def _drop_watches_under(self, path):
-        """Drop ``path``'s watch plus every descendant watch, and evict the
-        content-cache entries under ``path`` — file-level DELETE/MOVED_FROM
-        eviction never sees files inside a dropped subtree, so without
-        this their entries would linger until the next watch-tree rebuild."""
+        """Drop ``path``'s watch plus every descendant watch."""
         prefix = path.rstrip(os.sep) + os.sep
         victims = [wd for wd, (p, _owners) in list(self._wds.items())
                    if p == path or p.startswith(prefix)]
         if not victims:
             return
-        stale = [key for key in self._content_cache if key.startswith(prefix)]
-        for key in stale:
-            del self._content_cache[key]
         for wd in victims:
             del self._wds[wd]
             self._link_wds.pop(wd, None)
@@ -317,24 +305,6 @@ class InotifyWatcher:
                     "event handler error: {!r}".format(exc), host="warning")
         return changed
 
-    def _content_unchanged(self, path):
-        """True when ``path``'s content hashes to the last observed value —
-        a close-write that changed nothing (an emulator opening a save file
-        without writing to it). The cache is per-path content state,
-        refreshed on every observed close-write; uncached, unreadable and
-        oversized files are never filtered — the over-sync direction is
-        safe, a wrongly-dropped change is not."""
-        try:
-            if os.path.getsize(path) > _CONTENT_HASH_MAX:
-                return False
-            with open(path, "rb") as fh:
-                digest = hashlib.sha256(fh.read()).hexdigest()
-        except OSError:
-            return False
-        known = self._content_cache.get(path)
-        self._content_cache[path] = digest
-        return known == digest
-
     def _handle_event(self, wd, mask, name):
         if mask & Inotify.IN_Q_OVERFLOW:
             return self._on_overflow()
@@ -368,11 +338,6 @@ class InotifyWatcher:
                         self._add_tree(set(owners), os.path.realpath(child))
                 except OSError:
                     pass
-        if name and mask & Inotify.IN_CLOSE_WRITE:
-            if self._content_unchanged(os.path.join(path, name)):
-                return set()
-        if name and mask & (Inotify.IN_DELETE | Inotify.IN_MOVED_FROM):
-            self._content_cache.pop(os.path.join(path, name), None)
         return self._scopes_for(wd, owners)
 
     def _on_overflow(self):
@@ -380,12 +345,7 @@ class InotifyWatcher:
         self._plugin.log_buffer.log(
             "inotify queue overflow; scheduling a full resync of all pairs",
             host="warning")
-        names = {p["name"] for p in self._plugin.config["pairs"] if p["local"]}
+        names = self._plugin.complete_pair_names()
         if names:
             self._plugin.on_fs_change(names)
         return set()
-
-    def _set_watcher_status(self, mode):
-        """status["watcher"] is on | off | unavailable (frontend hint)."""
-        self._plugin.status["watcher"] = mode
-        self._plugin.emit_status()

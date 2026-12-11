@@ -10,10 +10,6 @@ export function toast(body: string) {
   toaster.toast({ title: "Next Deck", body });
 }
 
-export function toastError(body: string) {
-  toast(body);
-}
-
 export function toastSynced(info: SyncedPayload) {
   toast(info.ok ? t("notify.synced", { pair: info.pair })
                 : t("notify.failed", { pair: info.pair }));

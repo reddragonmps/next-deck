@@ -65,19 +65,8 @@ def scan_link_dirs(root):
     return dir_links, file_links, broken
 
 
-def ensure_remote_dirs_sync(cfg, remote_path, ensured):
-    """MKCOL every segment of ``remote_path`` not already in ``ensured``;
-    (ok, error).
-
-    ``ensured`` is the session's set of dav paths already created — shared
-    prefixes across links are not created twice. Stops at the first failing
-    segment; later segments would fail behind it anyway.
-    """
-    for dav in dav_paths(remote_path):
-        if dav in ensured:
-            continue
-        ok, err = webdav_mkcol(cfg["url"], cfg["user"], cfg["password"], dav)
-        if not ok:
-            return False, err
-        ensured.add(dav)
-    return True, None
+def mkcol_segment(cfg, dav):
+    """MKCOL one segment of a remote path; (ok, error). The ensure phase's
+    single MKCOL call site — the engine reserves segments and waits on
+    parents before calling this (engine._ensure_remote_dirs)."""
+    return webdav_mkcol(cfg["url"], cfg["user"], cfg["password"], dav)

@@ -2,7 +2,7 @@ import type { CSSProperties } from "react";
 import { Dropdown, Field, PanelSection, TextField } from "@decky/ui";
 import { saveConfig } from "../backend";
 import { t } from "../i18n";
-import { errMsg, toast, toastError } from "../lib/ui";
+import { errMsg, toast } from "../lib/ui";
 import type { Config, IntervalUnit } from "../types";
 import { theme } from "../armada-control/theme";
 import { ButtonRow, ControlRow, ToggleRow } from "../armada-control/components/widgets";
@@ -77,7 +77,7 @@ function saveSettings(drafts: ConfigDrafts, config: Config, onSaved: () => void)
   return async () => {
     const value = Number.parseInt(drafts.intervalValue, 10);
     if (!Number.isInteger(value) || value < 0) {
-      toastError(t("config.intervalInvalid"));
+      toast(t("config.intervalInvalid"));
       return;
     }
     try {
@@ -96,7 +96,7 @@ function saveSettings(drafts: ConfigDrafts, config: Config, onSaved: () => void)
       });
       toast(t("config.saved"));
       onSaved();
-    } catch (error) { toastError(errMsg(error)); }
+    } catch (error) { toast(errMsg(error)); }
   };
 }
 

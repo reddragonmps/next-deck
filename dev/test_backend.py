@@ -208,6 +208,7 @@ async def assert_no_stray_tasks():
 def test_config_roundtrip(mod, settings):
     store = mod.ConfigStore(os.path.join(settings, "config.json"))
     assert store.load() == mod.ConfigStore.defaults()
+    assert mod.ConfigStore.defaults()["follow_symlinks"] is False
     cfg = make_config(pairs=[pair("Docs ünicode", "", "/Docs")])
     clean = store.save(cfg)
     assert statmod.S_IMODE(os.stat(store.path).st_mode) == 0o600
@@ -810,12 +811,14 @@ async def test_symlink_mkcol_segments(mod, settings):
         await plugin.sync_now()
         # main run + one run per link
         assert await wait_until(lambda: len(read_transcript(transcript)) == 3)
-        # the shared cloud prefix is ensured once, not once per link
-        assert mkcol_calls == ["Docs", "Docs/l1", "Docs/l2"], mkcol_calls
+        # the shared cloud prefix is ensured once, not once per link, and
+        # each link ensures its own segment — concurrent runs may interleave
+        # their calls, so the contract is the multiset, not the order
+        assert sorted(mkcol_calls) == ["Docs", "Docs/l1", "Docs/l2"], mkcol_calls
         # second sync: everything cached, no MKCOL round-trips
         await plugin.sync_now()
         assert await wait_until(lambda: len(read_transcript(transcript)) == 6)
-        assert mkcol_calls == ["Docs", "Docs/l1", "Docs/l2"], mkcol_calls
+        assert sorted(mkcol_calls) == ["Docs", "Docs/l1", "Docs/l2"], mkcol_calls
     finally:
         await plugin._unload()
 
@@ -883,29 +886,6 @@ async def test_symlink_toggle(mod, settings):
         recs = read_transcript(transcript)
         link_rec = rec_for(recs, "/Docs/sub")
         assert link_rec["argv"][-2] == target, link_rec
-    finally:
-        await plugin._unload()
-    await assert_no_stray_tasks()
-
-@integration("symsymdef")
-async def test_symlink_default_off(mod, settings):
-    transcript = os.path.join(settings, "t.jsonl")
-    a, target = _make_link_tree(settings)
-    # no follow_symlinks key anywhere: the validated default must be off
-    write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
-    assert mod.ConfigStore.defaults()["follow_symlinks"] is False
-    allow_mkcol(mod)
-    plugin = make_plugin(mod, transcript)
-    await plugin._main()
-    try:
-        assert target not in watched(plugin.watcher), watched(plugin.watcher)
-        await plugin.sync_now()
-        assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
-        await asyncio.sleep(DEBOUNCE * 4)
-        assert len(read_transcript(transcript)) == 1, \
-            "the default must suppress link runs: {}".format(
-                len(read_transcript(transcript)))
-        assert not any("syncing target" in l for l in log_lines(plugin))
     finally:
         await plugin._unload()
     await assert_no_stray_tasks()
@@ -1094,8 +1074,8 @@ async def test_etag_gate(mod, settings):
         assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
         assert await wait_until(lambda: plugin.status["state"] == "idle")
         assert probes == ["/Docs", "/Docs"], probes
-        assert plugin.engine._root_etags.get("Docs") == '"root-1"'
-        assert plugin.engine._root_warn_etags.get("Docs") == '"root-1"'
+        assert plugin.engine._baselines.get("Docs") == '"root-1"'
+        assert plugin.engine._warn_refs.get("Docs") == '"root-1"'
 
         # unchanged on both sides: the watcher covers the tree, so the
         # unchanged root etag skips the scope — and the worker survives
@@ -1113,7 +1093,7 @@ async def test_etag_gate(mod, settings):
         await plugin.sync_now()
         assert await wait_until(lambda: len(read_transcript(transcript)) == 2)
         assert await wait_until(lambda: plugin.status["state"] == "idle")
-        assert plugin.engine._root_etags.get("Docs") == '"root-2"'
+        assert plugin.engine._baselines.get("Docs") == '"root-2"'
 
         # local change with a quiet server: the watcher's dirty mark forces
         # the tree-only run (watcher-driven scopes are not etag-gated)
@@ -1149,8 +1129,8 @@ async def test_etag_gate_links(mod, settings):
         await plugin.sync_now()
         assert await wait_until(lambda: len(read_transcript(transcript)) == 2)
         assert await wait_until(lambda: plugin.status["state"] == "idle")
-        assert plugin.engine._root_etags.get("Docs") == '"root-1"'
-        assert plugin.engine._link_etags.get(("Docs", "sub")) == '"link-1"'
+        assert plugin.engine._baselines.get("Docs") == '"root-1"'
+        assert plugin.engine._baselines.get(("link", "Docs", "sub")) == '"link-1"'
 
         # server change elsewhere under the pair root: the tree runs (root
         # etag moved) while the unchanged link is skipped per-link
@@ -1167,7 +1147,305 @@ async def test_etag_gate_links(mod, settings):
         await plugin.sync_now()
         assert await wait_until(lambda: len(read_transcript(transcript)) == 5)
         assert await wait_until(lambda: plugin.status["state"] == "idle")
-        assert plugin.engine._link_etags.get(("Docs", "sub")) == '"link-2"'
+        assert plugin.engine._baselines.get(("link", "Docs", "sub")) == '"link-2"'
+    finally:
+        mod.webdav.webdav_etag = orig
+        await plugin._unload()
+    await assert_no_stray_tasks()
+
+
+@integration("etag-post-run")
+async def test_link_baseline_is_post_run_state(mod, settings):
+    """The watcher routes a change inside a link target to the link
+    scope; its run saves the POST-RUN server state as the baseline —
+    not the pre-run etag, which the run's own upload moves past. The
+    upload also propagates up to the pair root, so the run refreshes
+    the pair's root baseline with one root probe: the next full
+    request must skip the whole pair — no link re-run, no tree
+    catch-up, no toast."""
+    transcript = os.path.join(settings, "t.jsonl")
+    a, target = _make_link_tree(settings)
+    write_config(mod, settings, make_config(
+        pairs=[pair("Docs", a, "/Docs")], follow_symlinks=True))
+    allow_mkcol(mod)
+    # hand-scripted server: the link run sleeps so pass 1's tree
+    # post-run probe is deterministic; every run's upload moves its
+    # folder's etag and — propagated upward — the pair root's
+    seqs = {"/Docs": ['"root-1"', '"root-1"', '"root-2"', '"root-2"'],
+            "/Docs/sub": ['"link-1"', '"link-2"', '"link-2"',
+                          '"link-3"', '"link-3"']}
+    counts = dict.fromkeys(seqs, 0)
+
+    def fake_etag(base_url, user, password, dav_path):
+        seq = seqs.get(dav_path)
+        if seq is None:
+            return None, None
+        n = counts[dav_path]
+        counts[dav_path] += 1
+        return seq[min(n, len(seq) - 1)], None
+
+    orig = mod.webdav.webdav_etag
+    mod.webdav.webdav_etag = fake_etag
+    orig_emit = decky.emit
+    toasts = []
+
+    async def fake_emit(event, *args):
+        if event == "nextdeck/synced":
+            toasts.append(args[0])
+
+    decky.emit = fake_emit
+    plugin = make_plugin(mod, transcript, {
+        "NEXTDECK_FAKE_SLEEP": "0.5",
+        "NEXTDECK_FAKE_SLEEP_PATH": "/Docs/sub"})
+    await plugin._main()
+    try:
+        eng = plugin.engine
+        link_scope = ("link", "Docs", "sub")
+        # pass 1: full request — tree + link run; the link's baseline
+        # is its post-run probe (link-2: the run's upload moved it)
+        await plugin.sync_now()
+        assert await wait_until(
+            lambda: len(read_transcript(transcript)) == 2, timeout=15)
+        assert await wait_until(lambda: plugin.status["state"] == "idle")
+        assert eng._baselines.get(link_scope) == '"link-2"'
+        # pass 2: a change INSIDE the link target — the watcher routes
+        # it to the link scope, which syncs alone; its baseline becomes
+        # the post-run state (link-3), not the pre-run etag (link-2)
+        with open(os.path.join(target, "f.txt"), "w", encoding="utf-8") as fh:
+            fh.write("x")
+        assert await wait_until(
+            lambda: len(read_transcript(transcript)) == 3, timeout=15)
+        assert await wait_until(lambda: plugin.status["state"] == "idle")
+        await asyncio.sleep(DEBOUNCE * 4)
+        assert len(read_transcript(transcript)) == 3, \
+            "the link run must not drag in the tree"
+        assert eng._baselines.get(link_scope) == '"link-3"'
+        # the run's upload propagated up: the refresh probed the pair
+        # root once and recorded the post-upload state as its baseline
+        assert eng._baselines.get("Docs") == '"root-2"'
+        # pass 3: full request, nothing changed since pass 2 — the
+        # pair skips entirely: no link re-run, no tree catch-up,
+        # no toast
+        toasts.clear()
+        await plugin.sync_now()
+        def skip_lines():
+            return sum("nothing changed locally or on the server" in l
+                       for l in log_lines(plugin))
+        assert await wait_until(lambda: skip_lines() >= 1), \
+            "the unchanged pair must skip with a log line"
+        assert [remote_of(r) for r in read_transcript(transcript)] == [
+            "/Docs", "/Docs/sub", "/Docs/sub"], \
+            "the pair must skip, not chase its own upload with a " \
+            "tree catch-up"
+        assert toasts == [], "a skipped pair must not notify"
+        # pass 4: still nothing changed — silent again
+        await plugin.sync_now()
+        assert await wait_until(lambda: skip_lines() >= 2)
+        assert len(read_transcript(transcript)) == 3
+        assert toasts == []
+    finally:
+        decky.emit = orig_emit
+        mod.webdav.webdav_etag = orig
+        await plugin._unload()
+    await assert_no_stray_tasks()
+
+
+@integration("etag-fanout")
+async def test_fanout_saves_pair_state_after_gather(mod, settings):
+    """A fan-out's link uploads propagate their etags up to the pair
+    root; the tree's state save waits for the gather so its post-run
+    root probe sees them all — one probe, no re-probe after the
+    fan-out. The next full request then skips the whole pair."""
+    transcript = os.path.join(settings, "t.jsonl")
+    a, target = _make_link_tree(settings)
+    write_config(mod, settings, make_config(
+        pairs=[pair("Docs", a, "/Docs")], follow_symlinks=True))
+    allow_mkcol(mod)
+    # the link run sleeps: the tree run exits while the link upload is
+    # still in flight, so the tree's post-run probe only sees the
+    # propagated root etag when the save waits for the gather
+    plugin = make_plugin(mod, transcript, {
+        "NEXTDECK_FAKE_SLEEP": "0.5",
+        "NEXTDECK_FAKE_SLEEP_PATH": "/Docs/sub"})
+    counts = {"/Docs": 0, "/Docs/sub": 0}
+
+    def sub_ran():
+        return any(remote_of(r) == "/Docs/sub"
+                   for r in read_transcript(transcript))
+
+    def fake_etag(base_url, user, password, dav_path):
+        counts[dav_path] += 1
+        if dav_path == "/Docs/sub":
+            # pre-run probe: link-1; the post-run probe (after the
+            # run's upload): link-2
+            return ('"link-1"' if counts[dav_path] == 1
+                    else '"link-2"'), None
+        # the root: the first probe sees root-1; later probes see the
+        # propagated root-2 only once the link's upload has landed
+        # (its transcript record is written at exit)
+        if counts[dav_path] == 1:
+            return '"root-1"', None
+        return ('"root-2"' if sub_ran() else '"root-1"'), None
+
+    orig = mod.webdav.webdav_etag
+    mod.webdav.webdav_etag = fake_etag
+    await plugin._main()
+    try:
+        eng = plugin.engine
+        # pass 1: full request — tree + link run concurrently
+        await plugin.sync_now()
+        assert await wait_until(
+            lambda: len(read_transcript(transcript)) == 2, timeout=15)
+        assert await wait_until(lambda: plugin.status["state"] == "idle")
+        # the tree's baseline is the POST-FAN-OUT root (the link
+        # upload's etag propagated up before the probe), not the
+        # mid-fan-out root
+        assert eng._baselines.get("Docs") == '"root-2"', \
+            eng._baselines.get("Docs")
+        assert eng._baselines.get(("link", "Docs", "sub")) == '"link-2"'
+        # pass 2: nothing changed — the root probe matches the
+        # post-fan-out baseline, the pair skips with one probe
+        await plugin.sync_now()
+        assert await wait_until(
+            lambda: any("nothing changed locally or on the server" in l
+                        for l in log_lines(plugin))), \
+            "the unchanged pair must skip with a log line"
+        assert len(read_transcript(transcript)) == 2
+    finally:
+        mod.webdav.webdav_etag = orig
+        await plugin._unload()
+    await assert_no_stray_tasks()
+
+
+@integration("etag-notreerefresh")
+async def test_notree_fanout_refreshes_pair_root(mod, settings):
+    """Sync Now racing the watcher debounce: the root is quiet but a
+    link is dirty, so the fan-out runs the link alone — no tree run,
+    and no tree state save follows that would keep the pair's root
+    baseline current. The link's upload propagates up, and its refresh
+    records the post-upload root state: the next full request must
+    skip the pair, not chase the sync's own echo with a tree
+    catch-up."""
+    transcript = os.path.join(settings, "t.jsonl")
+    a, _target = _make_link_tree(settings)
+    write_config(mod, settings, make_config(
+        pairs=[pair("Docs", a, "/Docs")], follow_symlinks=True))
+    allow_mkcol(mod)
+    # transcript-driven fake server: every link run's upload moves its
+    # folder's etag and — propagated upward — the pair root's (the
+    # fake client writes the run's record at exit)
+    def sub_runs():
+        return sum(1 for r in read_transcript(transcript)
+                   if remote_of(r) == "/Docs/sub")
+
+    def fake_etag(base_url, user, password, dav_path):
+        if dav_path == "/Docs/sub":
+            return '"link-{}"'.format(min(sub_runs() + 1, 3)), None
+        return '"root-{}"'.format(min(sub_runs() + 1, 3)), None
+
+    orig = mod.webdav.webdav_etag
+    mod.webdav.webdav_etag = fake_etag
+    orig_emit = decky.emit
+    toasts = []
+
+    async def fake_emit(event, *args):
+        if event == "nextdeck/synced":
+            toasts.append(args[0])
+
+    decky.emit = fake_emit
+    plugin = make_plugin(mod, transcript)
+    await plugin._main()
+    try:
+        eng = plugin.engine
+        link_scope = ("link", "Docs", "sub")
+        # pass 1: full request — tree + link run; the tree's state
+        # save lands after the gather, so its root probe sees the
+        # link upload's propagated etag
+        await plugin.sync_now()
+        assert await wait_until(
+            lambda: len(read_transcript(transcript)) == 2, timeout=15)
+        assert await wait_until(lambda: plugin.status["state"] == "idle")
+        assert eng._baselines.get("Docs") == '"root-2"'
+        assert eng._baselines.get(link_scope) == '"link-2"'
+        assert len(toasts) == 1
+        # pass 2: the fan-out with a quiet root and a dirty link —
+        # the link runs alone; its refresh records the post-upload
+        # root state (nothing else would: no tree save follows)
+        eng._dirty.add(link_scope)
+        ok, runs, failed = await eng._run_pair("Docs", None, link_runs=True)
+        assert ok and runs == 1 and failed == 0
+        assert len(read_transcript(transcript)) == 3
+        assert eng._baselines.get("Docs") == '"root-3"'
+        assert eng._baselines.get(link_scope) == '"link-3"'
+        # pass 3: full request, nothing changed — the pair skips: no
+        # tree catch-up chasing its own propagated upload
+        await plugin.sync_now()
+
+        def skip_lines():
+            return sum("nothing changed locally or on the server" in l
+                       for l in log_lines(plugin))
+
+        assert await wait_until(lambda: skip_lines() >= 1), \
+            "the unchanged pair must skip with a log line"
+        assert len(read_transcript(transcript)) == 3, \
+            "the pair must skip, not chase its own upload with a " \
+            "tree catch-up"
+        assert len(toasts) == 1, "a skipped pair must not notify"
+    finally:
+        decky.emit = orig_emit
+        mod.webdav.webdav_etag = orig
+        await plugin._unload()
+    await assert_no_stray_tasks()
+
+
+@integration("etag-newlink")
+async def test_new_link_gets_baseline_on_first_sync(mod, settings):
+    """A new directory symlink's first probe 404s (the cloud folder
+    does not exist yet); the run creates it and uploads — the post-run
+    probe records a baseline, so the link does not re-run on the next
+    full request although its upload moved the root etag upward."""
+    transcript = os.path.join(settings, "t.jsonl")
+    a, target = _make_link_tree(settings)
+    write_config(mod, settings, make_config(
+        pairs=[pair("Docs", a, "/Docs")], follow_symlinks=True))
+    allow_mkcol(mod)
+    counts = {"/Docs": 0, "/Docs/sub": 0}
+
+    def fake_etag(base_url, user, password, dav_path):
+        counts[dav_path] += 1
+        if dav_path == "/Docs/sub":
+            # first probe: 404 shape — the folder does not exist yet;
+            # after the run created it and uploaded, it exists
+            return ((None, None) if counts[dav_path] == 1
+                    else '"link-1"', None)
+        # the root: the new link's upload propagates up from pass 2 on
+        return ('"root-1"' if counts[dav_path] <= 2 else '"root-2"'), None
+
+    orig = mod.webdav.webdav_etag
+    mod.webdav.webdav_etag = fake_etag
+    plugin = make_plugin(mod, transcript)
+    await plugin._main()
+    try:
+        eng = plugin.engine
+        link_scope = ("link", "Docs", "sub")
+        # pass 1: tree + link run; the link's 404 probe forces the
+        # MKCOL ensure, and its post-run probe records a baseline
+        await plugin.sync_now()
+        assert await wait_until(
+            lambda: len(read_transcript(transcript)) == 2)
+        assert await wait_until(lambda: plugin.status["state"] == "idle")
+        assert eng._baselines.get(link_scope) == '"link-1"'
+        # pass 2: the new link's upload moved the root upward -> the
+        # tree runs its bounded catch-up, but the link (baselined on
+        # its FIRST sync) must not re-run
+        await plugin.sync_now()
+        assert await wait_until(
+            lambda: len(read_transcript(transcript)) == 3, timeout=8), \
+            "the tree's catch-up must run although the link must not"
+        assert await wait_until(lambda: plugin.status["state"] == "idle")
+        recs = read_transcript(transcript)
+        assert remote_of(recs[2]) == "/Docs", recs
+        assert eng._baselines.get(link_scope) == '"link-1"'
     finally:
         mod.webdav.webdav_etag = orig
         await plugin._unload()
@@ -1368,6 +1646,110 @@ async def test_conflict_resolution(mod, settings):
     await assert_no_stray_tasks()
 
 
+@integration("conflicts-keeplocal-toast")
+async def test_keeplocal_resolution_toasts(mod, settings):
+    """The keep-local rename IS the local change: the resolution must
+    dirty-mark the scope itself. The watcher's event for the rename can
+    land while the scope is active and route to the echo set — hiding
+    the change from the gate and the provably-empty check, so the
+    upload would run and report the cycle provably empty: silently,
+    without the synced toast. Pin the observable outcome: the
+    resolution's upload notifies like any other sync."""
+    transcript = os.path.join(settings, "t.jsonl")
+    a = os.path.join(settings, "A"); os.mkdir(a)
+    conflict_rel = "save (conflicted copy 2026-12-10 110000).sav"
+    with open(os.path.join(a, conflict_rel), "w", encoding="utf-8") as fh:
+        fh.write("local")
+    write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
+    # stable etag: the quiet path must be AVAILABLE, else every probe
+    # failure would run the tree and the toast could never be missing
+    orig_etag = mod.webdav.webdav_etag
+    mod.webdav.webdav_etag = (
+        lambda base_url, user, password, dav_path: ('"e1"', None))
+    orig_emit = decky.emit
+    toasts = []
+
+    async def fake_emit(event, *args):
+        if event == "nextdeck/synced":
+            toasts.append(args[0])
+
+    decky.emit = fake_emit
+    plugin = make_plugin(mod, transcript)
+    await plugin._main()
+    try:
+        eng = plugin.engine
+        # prime: a sync already happened (baseline == warn-ref) and the
+        # conflict was detected after it — the state keep-local resolves
+        eng._baselines["Docs"] = '"e1"'
+        eng._warn_refs["Docs"] = '"e1"'
+        eng._dirty.discard("Docs")
+        eng._conflicts[("Docs", None, conflict_rel)] = a
+        result = await plugin.resolve_conflicts(
+            [{"pair": "Docs", "rel": None, "path": conflict_rel,
+              "keep": "local"}])
+        assert result["resolved"] == [
+            {"pair": "Docs", "rel": None, "path": conflict_rel}]
+        assert not result["failed"]
+        with open(os.path.join(a, "save.sav"), encoding="utf-8") as fh:
+            assert fh.read() == "local", "the copy must be renamed back"
+        assert await wait_until(
+            lambda: len(read_transcript(transcript)) >= 1, timeout=15), \
+            "the resolution's upload must run"
+        assert await wait_until(lambda: plugin.status["state"] == "idle")
+        await asyncio.sleep(DEBOUNCE * 4)
+        assert toasts == [{"pair": "Docs", "ok": True}], \
+            "keep-local's upload must notify like any other sync, got: {}" \
+            .format(toasts)
+    finally:
+        decky.emit = orig_emit
+        mod.webdav.webdav_etag = orig_etag
+        await plugin._unload()
+    await assert_no_stray_tasks()
+
+
+@integration("conflicts-no-synced-toast")
+async def test_conflict_cycle_suppresses_synced_toast(mod, settings):
+    """A cycle that creates a conflict notifies ONCE: the conflict
+    toast IS the cycle's notification — a "synced" toast on top of
+    it would contradict "action needed" (the local version sits in
+    the conflicted copy waiting for the user's decision). The
+    conflict toast still fires; the synced toast for that pair in
+    that cycle does not."""
+    transcript = os.path.join(settings, "t.jsonl")
+    a = os.path.join(settings, "A"); os.mkdir(a)
+    conflict_rel = "save (conflicted copy 2026-12-10 110000).sav"
+    with open(os.path.join(a, conflict_rel), "w", encoding="utf-8") as fh:
+        fh.write("local")
+    write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
+    orig_emit = decky.emit
+    synced = []
+    conflict_toasts = []
+
+    async def fake_emit(event, *args):
+        if event == "nextdeck/synced":
+            synced.append(args[0])
+        elif event == "nextdeck/conflicts":
+            conflict_toasts.append(args[0])
+
+    decky.emit = fake_emit
+    try:
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+        try:
+            await plugin.sync_now()
+            assert await wait_until(lambda: plugin.status["conflicts"])
+            assert await wait_until(lambda: conflict_toasts == [{"count": 1}])
+            assert await wait_until(lambda: plugin.status["state"] == "idle")
+            await asyncio.sleep(DEBOUNCE * 4)
+            assert synced == [], \
+                "a conflict cycle must not also toast 'synced'"
+        finally:
+            await plugin._unload()
+    finally:
+        decky.emit = orig_emit
+    await assert_no_stray_tasks()
+
+
 @integration("watcher-conflicts")
 async def test_watcher_conflict_filter(mod, settings):
     a, target = _make_link_tree(settings)
@@ -1419,7 +1801,7 @@ async def test_both_sides_warning(mod, settings):
             await plugin.sync_now()
             assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
             assert await wait_until(lambda: plugin.status["state"] == "idle")
-            assert plugin.engine._root_etags.get("Docs") == '"root-1"'
+            assert plugin.engine._baselines.get("Docs") == '"root-1"'
             assert not any("changed on the server and locally" in l
                            for l in log_lines(plugin))
 
@@ -1475,7 +1857,7 @@ async def test_both_sides_no_false_positive(mod, settings):
             assert await wait_until(
                 lambda: len(read_transcript(transcript)) == 1)
             await asyncio.sleep(DEBOUNCE * 2)
-            assert plugin.engine._root_warn_etags.get("Docs") == '"root-2"'
+            assert plugin.engine._warn_refs.get("Docs") == '"root-2"'
             assert not any("changed on the server and locally" in l
                            for l in log_lines(plugin))
 
@@ -1533,13 +1915,16 @@ async def test_link_probe_skip(mod, settings):
         assert sorted(probes[2:]) == ["/Docs", "/Docs/sub"], probes
 
         # root quiet + link dirty: the root etag proves every link
-        # folder unchanged, so the dirty link runs with no per-link probe
+        # folder unchanged, so the dirty link runs with no per-link
+        # probe; its upload propagates up to the root, so the refresh
+        # spends one root probe (never a per-link one) to keep the
+        # pair's recorded root state current
         probes.clear()
         plugin.engine._dirty.add(("link", "Docs", "sub"))
         ok, runs, failed = await plugin.engine._run_pair(
             "Docs", None, link_runs=True)
         assert ok and runs == 1 and failed == 0
-        assert probes == ["/Docs", "/Docs/sub"], probes
+        assert probes == ["/Docs", "/Docs/sub", "/Docs"], probes
         assert ("link", "Docs", "sub") not in plugin.engine._dirty
         assert len(read_transcript(transcript)) == 3
     finally:
@@ -1847,6 +2232,90 @@ async def test_sync_notifications(mod, settings):
     await assert_no_stray_tasks()
 
 
+@integration("noopsilence")
+async def test_noop_silence(mod, settings):
+    """A pass after a watcher sync with nothing changed must be silent
+    AND run nothing: the baseline is the POST-RUN server state (the
+    run's own upload moved the cloud after the pre-run probe), so the
+    next probe matching it skips the pair with a single probe — the old
+    afterglow no-op pass is gone. A real local change still notifies."""
+    transcript = os.path.join(settings, "t.jsonl")
+    a = os.path.join(settings, "A"); os.mkdir(a)
+    write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
+    # the fake etag source moves after the first probe of /Docs: run 1's
+    # pre-run probe sees root-1, the run's upload moves the server to
+    # root-2, and the post-run probe records that as the baseline
+    probes = []
+
+    def fake_etag(base_url, user, password, dav_path):
+        probes.append(dav_path)
+        n = probes.count(dav_path)
+        return '"root-1"' if n == 1 else '"root-2"', None
+
+    orig = mod.webdav.webdav_etag
+    mod.webdav.webdav_etag = fake_etag
+    orig_emit = decky.emit
+    events = []
+
+    async def fake_emit(event, *args):
+        events.append((event, args))
+
+    decky.emit = fake_emit
+    try:
+        plugin = make_plugin(mod, transcript)
+        await plugin._main()
+
+        def synced():
+            return [args[0] for e, args in events
+                    if e == "nextdeck/synced"]
+
+        def skip_lines():
+            return sum("nothing changed locally or on the server" in l
+                       for l in log_lines(plugin))
+
+        try:
+            # first full request: no baselines, no reference -> the tree
+            # runs and notifies (a real first pass)
+            await plugin.sync_now()
+            assert await wait_until(
+                lambda: len(read_transcript(transcript)) == 1)
+            assert await wait_until(
+                lambda: synced() == [{"pair": "Docs", "ok": True}])
+
+            # the pass after: the baseline IS the post-run state (root-2,
+            # recorded by the run's own post-run probe), the probe still
+            # sees root-2 and nothing is dirty -> the pair skips: one
+            # probe, no run, no toast (the afterglow pass is retired)
+            await plugin.sync_now()
+            assert await wait_until(lambda: skip_lines() >= 1), \
+                "the unchanged pair must skip with a log line"
+            assert len(read_transcript(transcript)) == 1, \
+                "an unchanged pair must not re-run: {}" \
+                .format(len(read_transcript(transcript)))
+            assert synced() == [{"pair": "Docs", "ok": True}]
+
+            # a real local change still notifies (dirty -> real work)
+            with open(os.path.join(a, "f.txt"), "w", encoding="utf-8") as fh:
+                fh.write("x")
+            assert await wait_until(
+                lambda: len(read_transcript(transcript)) == 2, timeout=8)
+            assert await wait_until(
+                lambda: synced() == [{"pair": "Docs", "ok": True}] * 2)
+
+            # the watcher-driven run left the post-run state as the
+            # baseline too: the next full request skips again, silently
+            await plugin.sync_now()
+            assert await wait_until(lambda: skip_lines() >= 2)
+            assert len(read_transcript(transcript)) == 2
+            assert synced() == [{"pair": "Docs", "ok": True}] * 2
+        finally:
+            await plugin._unload()
+    finally:
+        mod.webdav.webdav_etag = orig
+        decky.emit = orig_emit
+    await assert_no_stray_tasks()
+
+
 @integration("periolinks")
 async def test_periodic_sync_includes_links(mod, settings):
     transcript = os.path.join(settings, "t.jsonl")
@@ -1955,9 +2424,23 @@ class _FakeEtagHandler(_QuietHandler):
         self.wfile.write(body)
 
 
+def _ensure_only_plugin():
+    """The minimal plugin SyncEngine.__init__ tolerates (it only stores
+    it): the ensure-phase unit test drives _ensure_remote_dirs directly."""
+    class _P:
+        pass
+    return _P()
+
+
 @integration("webdav")
-def test_webdav_mkcol(mod, settings):
+async def test_webdav_mkcol(mod, settings):
+    """The MKCOL layer and the engine's ensure phase: segments are created
+    top-down with the auth header, 405 (exists) counts as success, segments
+    are URL-quoted, a failing segment stops the walk — and the ensure
+    phase reserves segments under a lock, so concurrent runs create a
+    shared prefix exactly once while their round trips overlap."""
     _FakeWebDavHandler.created = []
+    _FakeWebDavHandler.attempts = []
     _FakeWebDavHandler.last_auth = None
     server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeWebDavHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1965,33 +2448,56 @@ def test_webdav_mkcol(mod, settings):
     try:
         base = "http://127.0.0.1:{}".format(server.server_address[1])
         cfg = {"url": base, "user": "deck", "password": PASSWORD}
-        ok, err = mod.symlinks.ensure_remote_dirs_sync(cfg, "/Docs/sub", set())
+        # the primitive: one segment, quoted, with the auth header
+        ok, err = mod.symlinks.mkcol_segment(cfg, "Docs/sub")
+        assert ok, err
+        assert _FakeWebDavHandler.created == [
+            "/remote.php/dav/files/deck/Docs/sub"], _FakeWebDavHandler.created
+        assert _FakeWebDavHandler.last_auth == "Basic " + base64.b64encode(
+            "{}:{}".format("deck", PASSWORD).encode("utf-8")).decode("ascii")
+        # re-running: 405 (exists) counts as success
+        ok, err = mod.symlinks.mkcol_segment(cfg, "Docs/sub")
+        assert ok, err
+        # URL quoting: spaces and unicode in segments are escaped
+        mod.symlinks.mkcol_segment(cfg, "Emu Saves/retro arch")
+        assert "/remote.php/dav/files/deck/Emu%20Saves/retro%20arch" in \
+            _FakeWebDavHandler.created, _FakeWebDavHandler.created
+
+        # the engine's ensure phase: the segments top-down, from a clean
+        # cache
+        _FakeWebDavHandler.created = []
+        _FakeWebDavHandler.attempts = []
+        engine = mod.engine.SyncEngine(_ensure_only_plugin())
+        ok, err = await engine._ensure_remote_dirs(cfg, "/Docs/sub")
         assert ok, err
         assert _FakeWebDavHandler.created == [
             "/remote.php/dav/files/deck/Docs",
             "/remote.php/dav/files/deck/Docs/sub"], _FakeWebDavHandler.created
-        assert _FakeWebDavHandler.last_auth == "Basic " + base64.b64encode(
-            "{}:{}".format("deck", PASSWORD).encode("utf-8")).decode("ascii")
-        # re-running with a fresh cache: 405 (exists) counts as success
-        ok, err = mod.symlinks.ensure_remote_dirs_sync(cfg, "/Docs/sub", set())
-        assert ok, err
-        # a failing segment stops the walk; later segments are not attempted
-        ok, err = mod.symlinks.ensure_remote_dirs_sync(cfg, "/fail/x", set())
-        assert not ok and "HTTP 500" in err, (ok, err)
-        assert "/remote.php/dav/files/deck/fail/x" not in _FakeWebDavHandler.created
-        # shared segments are ensured once per cache, not once per path
-        shared = set()
+        # the ensured set is the session cache: the second path creates
+        # only its own segment
         before = len(_FakeWebDavHandler.attempts)
-        mod.symlinks.ensure_remote_dirs_sync(cfg, "/Docs/x", shared)
-        mod.symlinks.ensure_remote_dirs_sync(cfg, "/Docs/y", shared)
+        ok, err = await engine._ensure_remote_dirs(cfg, "/Docs/other")
+        assert ok, err
         assert _FakeWebDavHandler.attempts[before:] == [
-            "/remote.php/dav/files/deck/Docs",
-            "/remote.php/dav/files/deck/Docs/x",
-            "/remote.php/dav/files/deck/Docs/y"], _FakeWebDavHandler.attempts
-        # URL quoting: spaces and unicode in segments are escaped
-        mod.symlinks.webdav_mkcol(base, "deck", PASSWORD, "Emu Saves/retro arch")
-        assert "/remote.php/dav/files/deck/Emu%20Saves/retro%20arch" in \
-            _FakeWebDavHandler.created, _FakeWebDavHandler.created
+            "/remote.php/dav/files/deck/Docs/other"], \
+            _FakeWebDavHandler.attempts[before:]
+        # a failing segment stops the walk; later segments are not attempted
+        ok, err = await engine._ensure_remote_dirs(cfg, "/fail/x")
+        assert not ok and "HTTP 500" in err, (ok, err)
+        assert "/remote.php/dav/files/deck/fail/x" not in \
+            _FakeWebDavHandler.attempts, _FakeWebDavHandler.attempts
+        # concurrent runs sharing a prefix: the prefix is created exactly
+        # once (reservation), the child segments overlap, and each child
+        # waits for the parent's creation instead of MKCOLing behind it
+        engine2 = mod.engine.SyncEngine(_ensure_only_plugin())
+        _FakeWebDavHandler.attempts = []
+        await asyncio.gather(
+            engine2._ensure_remote_dirs(cfg, "/Docs/x"),
+            engine2._ensure_remote_dirs(cfg, "/Docs/y"))
+        segs = [p.rsplit("/deck/", 1)[1]
+                for p in _FakeWebDavHandler.attempts]
+        assert segs.count("Docs") == 1, segs
+        assert sorted(segs) == ["Docs", "Docs/x", "Docs/y"], segs
     finally:
         server.shutdown()
         server.server_close()
@@ -2339,77 +2845,36 @@ async def test_watcher_symlinks(mod, settings):
 # watcher
 # --------------------------------------------------------------------------
 
-@integration("contentfilter")
-async def test_watcher_content_filter(mod, settings):
+@integration("no-close-write")
+async def test_watcher_ignores_contentless_closes(mod, settings):
+    """CLOSE_WRITE is not watched at all: a file opened with write intent
+    and closed WITHOUT a byte written (what an emulator does at launch)
+    produces no event and never dirty-marks — there is no content filter,
+    the noise is simply not listened for. A real write still syncs via
+    IN_MODIFY."""
     transcript = os.path.join(settings, "t.jsonl")
     a = os.path.join(settings, "A"); os.mkdir(a)
+    f = os.path.join(a, "save.bin")
+    with open(f, "wb") as fh:
+        fh.write(b"v1")
     write_config(mod, settings, make_config(pairs=[pair("Docs", a, "/Docs")]))
     plugin = make_plugin(mod, transcript)
     await plugin._main()
     try:
-        w = plugin.watcher
-        f = os.path.join(a, "save.bin")
-        # first write: caches the content, syncs
-        with open(f, "wb") as fh:
-            fh.write(b"v1")
-        assert await wait_until(lambda: len(read_transcript(transcript)) == 1)
-        await asyncio.sleep(DEBOUNCE * 3)
-        assert w._content_cache.get(f), "the close-write must cache content"
-
-        # contentless close-write (opened for writing, nothing written):
-        # the content check must filter it — no dirty mark, no sync
-        with open(f, "ab"):
-            pass
+        # IN_CLOSE_WRITE (0x00000008) is deliberately not watched
+        assert not (mod.watcher._WATCH_MASK & 0x00000008), \
+            "CLOSE_WRITE must not be watched"
+        # contentless close: no event at all -> silent
+        fd = os.open(f, os.O_RDWR)
+        os.close(fd)
         await asyncio.sleep(DEBOUNCE * 4)
-        assert len(read_transcript(transcript)) == 1, \
-            "a close-write that changed no content must not sync"
-
-        # a real content change still syncs (and refreshes the cache)
+        assert len(read_transcript(transcript)) == 0, \
+            "a contentless close must not dirty-mark or sync"
+        # a real write still syncs
         with open(f, "wb") as fh:
             fh.write(b"v2")
-        assert await wait_until(lambda: len(read_transcript(transcript)) == 2)
-        await asyncio.sleep(DEBOUNCE * 3)
-        with open(f, "ab"):
-            pass
-        await asyncio.sleep(DEBOUNCE * 4)
-        assert len(read_transcript(transcript)) == 2, \
-            "the refreshed cache must filter the next contentless close"
-
-        # delete + recreate with identical content: the eviction must
-        # dirty-mark the recreation (no drift)
-        os.remove(f)
-        assert await wait_until(lambda: len(read_transcript(transcript)) == 3)
-        with open(f, "wb") as fh:
-            fh.write(b"v2")
-        assert await wait_until(lambda: len(read_transcript(transcript)) == 4)
-
-        # oversized files are never filtered — even a contentless
-        # close-write on one still syncs (the safe direction)
-        mod.watcher._CONTENT_HASH_MAX = 4
-        try:
-            big = os.path.join(a, "big.bin")
-            with open(big, "wb") as fh:
-                fh.write(b"0123456789")
-            assert await wait_until(
-                lambda: len(read_transcript(transcript)) == 5)
-            with open(big, "ab"):
-                pass
-            assert await wait_until(
-                lambda: len(read_transcript(transcript)) == 6)
-        finally:
-            mod.watcher._CONTENT_HASH_MAX = 16 * 1024 * 1024
-
-        # a subtree dropped at runtime evicts its cache entries — they
-        # cannot accumulate until the next watch-tree rebuild
-        sub = os.path.join(a, "sub")
-        os.mkdir(sub)
-        assert await wait_until(lambda: sub in watched(w), timeout=5)
-        sf = os.path.join(sub, "s.bin")
-        with open(sf, "wb") as fh:
-            fh.write(b"s1")
-        assert await wait_until(lambda: w._content_cache.get(sf))
-        shutil.rmtree(sub)
-        assert await wait_until(lambda: sf not in w._content_cache)
+        assert await wait_until(
+            lambda: len(read_transcript(transcript)) == 1)
     finally:
         await plugin._unload()
     await assert_no_stray_tasks()
@@ -2782,6 +3247,42 @@ async def test_pair_rpcs(mod, settings):
     await assert_no_stray_tasks()
 
 
+@integration("invalidate")
+async def test_pair_crud_invalidates_only_touched_pair(mod, settings):
+    a = os.path.join(settings, "A"); os.mkdir(a)
+    b = os.path.join(settings, "B"); os.mkdir(b)
+    write_config(mod, settings, make_config(
+        pairs=[pair("A", a, "/A"), pair("B", b, "/B")]))
+    plugin = make_plugin(mod)
+    await plugin._main()
+    try:
+        eng = plugin.engine
+        eng._baselines.update({"A": '"a1"', "B": '"b1"'})
+        eng._warn_refs.update({"A": '"a1"', "B": '"b1"'})
+        eng._dirty.update({"B", ("link", "A", "sub"), ("link", "B", "sub")})
+
+        # editing pair B's cloud path leaves pair A's skip state alone
+        await plugin.update_pair(1, {"remote_path": "/B2"})
+        assert eng._baselines.get("A") == '"a1"'
+        assert eng._warn_refs.get("A") == '"a1"'
+        assert eng._dirty == {("link", "A", "sub")}
+        assert eng._baselines.get("B") is None
+        assert eng._warn_refs.get("B") is None
+
+        # the no-arg clear (a server change) still drops everything
+        eng.invalidate_sync_state()
+        assert eng._baselines == {} and eng._warn_refs == {}
+        assert eng._dirty == set()
+
+        # removing pair A leaves pair B alone
+        eng._baselines["B"] = '"b1"'
+        await plugin.remove_pair(0)
+        assert eng._baselines.get("B") == '"b1"'
+    finally:
+        await plugin._unload()
+    await assert_no_stray_tasks()
+
+
 # --------------------------------------------------------------------------
 # lifecycle
 # --------------------------------------------------------------------------
@@ -2871,7 +3372,6 @@ TESTS = [
     test_symlink_mkcol_segments,
     test_symlink_flatpak_filesystem,
     test_symlink_toggle,
-    test_symlink_default_off,
     test_link_scoped_sync,
     test_link_batch_fans_out,
     test_watcher_mixed_batch,
@@ -2881,13 +3381,20 @@ TESTS = [
     test_game_gate,
     test_gate_exit_status,
     test_sync_notifications,
+    test_noop_silence,
     test_worker_crash_net,
     test_periodic_sync_includes_links,
     test_etag_gate,
     test_etag_gate_links,
+    test_link_baseline_is_post_run_state,
+    test_fanout_saves_pair_state_after_gather,
+    test_notree_fanout_refreshes_pair_root,
+    test_new_link_gets_baseline_on_first_sync,
     test_conflicts_module,
     test_conflict_detection,
     test_conflict_resolution,
+    test_keeplocal_resolution_toasts,
+    test_conflict_cycle_suppresses_synced_toast,
     test_watcher_conflict_filter,
     test_both_sides_warning,
     test_both_sides_no_false_positive,
@@ -2904,7 +3411,7 @@ TESTS = [
     test_browse_rpc,
     test_watcher,
     test_watcher_symlinks,
-    test_watcher_content_filter,
+    test_watcher_ignores_contentless_closes,
     test_watcher_unavailable,
     test_overflow_resync,
     test_watcher_transient_error,
@@ -2912,6 +3419,7 @@ TESTS = [
     test_scheduler_disabled,
     test_sync_on_wake,
     test_pair_rpcs,
+    test_pair_crud_invalidates_only_touched_pair,
     test_clean_unload,
     test_static_greps,
 ]

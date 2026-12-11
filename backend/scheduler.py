@@ -69,32 +69,55 @@ class _BootTimerfd:
         self.fd = -1
 
 
-class Scheduler:
-    """One CLOCK_BOOTTIME timerfd, re-armed on every config save.
-
-    The timer repeats on its own, so the loop does zero work between ticks
-    and there is no per-tick re-arm to get wrong. A tick that lands mid-run
-    is dropped (no pile-up); the next one covers it.
-    """
+class _Timer:
+    """Shared plumbing for the two CLOCK_BOOTTIME timerfds: one loop
+    reader, one arm/re-arm/disarm cycle. Subclasses provide ``_period()``
+    (the seconds to arm with — and where the enable/disable log line
+    belongs) and ``_tick()`` (what one fire means)."""
 
     def __init__(self, plugin):
         self._plugin = plugin
-        self._timerfd = None
         self._loop = None
+        self._timerfd = None
 
     async def start(self):
         self._loop = asyncio.get_running_loop()
         timer = _BootTimerfd()
-        self._loop.add_reader(timer.fd, self._on_timerfd)
+        self._loop.add_reader(timer.fd, self._on_readable)
         self._timerfd = timer
         self.restart()
 
-    def _on_timerfd(self):
+    def restart(self):
+        """Re-arm with the subclass's current period."""
+        self._timerfd.drain()
+        self._timerfd.arm(self._period())
+
+    def stop(self):
+        if self._timerfd is not None:
+            self._loop.remove_reader(self._timerfd.fd)
+            self._timerfd.close()
+            self._timerfd = None
+
+    def _on_readable(self):
         self._timerfd.drain()
         self._tick()
 
-    def restart(self):
-        """Re-arm with the config's interval; 0 disables periodic sync."""
+    def _period(self):
+        raise NotImplementedError
+
+    def _tick(self):
+        raise NotImplementedError
+
+
+class Scheduler(_Timer):
+    """Periodic sync as one repeating CLOCK_BOOTTIME timerfd.
+
+    The timer repeats on its own, so the loop does zero work between ticks
+    and there is no per-tick re-arm to get wrong. A tick that lands
+    mid-run is dropped (no pile-up); the next one covers it.
+    """
+
+    def _period(self):
         value = self._plugin.config["sync_interval_value"]
         unit = self._plugin.config["sync_interval_unit"]
         seconds = value * INTERVAL_UNITS[unit]
@@ -105,21 +128,13 @@ class Scheduler:
         else:
             self._plugin.log_buffer.log("periodic sync: disabled",
                                         host="info")
-        self._timerfd.drain()
-        self._timerfd.arm(seconds)
-
-    def stop(self):
-        if self._timerfd is not None:
-            self._loop.remove_reader(self._timerfd.fd)
-            self._timerfd.close()
-            self._timerfd = None
+        return seconds
 
     def _tick(self):
         plugin = self._plugin
-        engine = plugin.engine
-        pairs = [p["name"] for p in plugin.config["pairs"] if p["local"]]
-        if not engine.running and pairs:
-            engine.request(pairs)
+        pairs = plugin.complete_pair_names()
+        if not plugin.engine.running and pairs:
+            plugin.engine.request(pairs)
 
 
 def _suspend_delta():
@@ -131,9 +146,9 @@ def _suspend_delta():
             - time.clock_gettime(time.CLOCK_MONOTONIC))
 
 
-class WakeSync:
-    """Sync on device wake: a second CLOCK_BOOTTIME timerfd used purely as
-    a resume detector.
+class WakeSync(_Timer):
+    """Sync on device wake: the second CLOCK_BOOTTIME timerfd used purely
+    as a resume detector.
 
     CHECK_S is a fixed cadence, not a sync interval: each fire compares
     _suspend_delta() against the previous fire's value — growth means the
@@ -148,45 +163,29 @@ class WakeSync:
     MIN_SUSPEND_S = 0.05
 
     def __init__(self, plugin):
-        self._plugin = plugin
-        self._timerfd = None
-        self._loop = None
+        super().__init__(plugin)
         self._delta = None
 
     async def start(self):
-        self._loop = asyncio.get_running_loop()
-        timer = _BootTimerfd()
-        self._loop.add_reader(timer.fd, self._on_timerfd)
-        self._timerfd = timer
         self._delta = _suspend_delta()
-        self.restart()
+        await super().start()
 
-    def restart(self):
+    def _period(self):
         """Arm the detector when sync_on_wake is on; disarm it otherwise."""
         if self._plugin.config["sync_on_wake"]:
             self._plugin.log_buffer.log("sync on wake: enabled", host="info")
-            seconds = self.CHECK_S
-        else:
-            self._plugin.log_buffer.log("sync on wake: disabled", host="info")
-            seconds = 0
-        self._timerfd.drain()
-        self._timerfd.arm(seconds)
+            return self.CHECK_S
+        self._plugin.log_buffer.log("sync on wake: disabled", host="info")
+        return 0.0
 
-    def stop(self):
-        if self._timerfd is not None:
-            self._loop.remove_reader(self._timerfd.fd)
-            self._timerfd.close()
-            self._timerfd = None
-
-    def _on_timerfd(self):
-        self._timerfd.drain()
+    def _tick(self):
         delta = _suspend_delta()
         previous = self._delta
         self._delta = delta
         if previous is None or delta <= previous + self.MIN_SUSPEND_S:
             return
         plugin = self._plugin
-        pairs = [p["name"] for p in plugin.config["pairs"] if p["local"]]
+        pairs = plugin.complete_pair_names()
         if not pairs:
             return
         plugin.log_buffer.log(

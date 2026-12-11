@@ -1,18 +1,12 @@
 import { definePlugin } from "@decky/api";
 import { Content } from "./Content";
 import { pluginIcon } from "./icons";
-import { startConflictNotifications } from "./lib/conflicts";
 import { startGameTracking } from "./lib/gameSessions";
-import { startSyncNotifications } from "./lib/notifications";
-
-let stopGameTracking: (() => void) | undefined;
-let stopSyncNotifications: (() => void) | undefined;
-let stopConflictNotifications: (() => void) | undefined;
+import { startToastListeners } from "./lib/notifications";
 
 export default definePlugin(() => {
-  stopGameTracking = startGameTracking();
-  stopSyncNotifications = startSyncNotifications();
-  stopConflictNotifications = startConflictNotifications();
+  const stopGameTracking = startGameTracking();
+  const stopToasts = startToastListeners();
   return {
     name: "Next Deck",
     content: <Content />,
@@ -20,8 +14,7 @@ export default definePlugin(() => {
     alwaysRender: true,
     onDismount() {
       stopGameTracking?.();
-      stopSyncNotifications?.();
-      stopConflictNotifications?.();
+      stopToasts();
     },
   };
 });

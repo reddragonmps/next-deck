@@ -22,7 +22,7 @@ export interface Config {
 
 export type ConfigPayload = Omit<Config, "password_set"> & { password: string };
 
-export type SyncState = "idle" | "syncing" | "error";
+type SyncState = "idle" | "syncing" | "error";
 
 export interface ConflictInfo {
   pair: string;
